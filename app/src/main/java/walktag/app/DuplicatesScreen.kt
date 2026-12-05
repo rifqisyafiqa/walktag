@@ -45,7 +45,7 @@ fun DuplicatesScreen(vm: AppViewModel) {
     val bytes = selected.sumOf { it.size }
 
     Scaffold(
-        topBar = { TopAppBar(navigationIcon = { BackIcon { vm.screen = Screen.HOME } }, title = { Text("Lagu dobel") }) },
+        topBar = { TopAppBar(navigationIcon = { BackIcon { vm.screen = Screen.HOME } }, title = { Text("Duplicate songs") }) },
         snackbarHost = { MessageBar(vm) },
         bottomBar = {
             if (vm.duplicates.isNotEmpty()) {
@@ -53,21 +53,21 @@ fun DuplicatesScreen(vm: AppViewModel) {
                     onClick = { confirm = true }, enabled = selected.isNotEmpty() && vm.batch == null,
                     colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
                     modifier = Modifier.fillMaxWidth().padding(12.dp),
-                ) { Text(vm.batch ?: "Hapus ${selected.size} file (${"%.1f".format(bytes / 1_048_576.0)} MB)") }
+                ) { Text(vm.batch ?: "Delete ${selected.size} files (${"%.1f".format(bytes / 1_048_576.0)} MB)") }
             }
         },
     ) { pad ->
         if (vm.duplicates.isEmpty()) {
             Box(Modifier.padding(pad).fillMaxSize().padding(32.dp), contentAlignment = Alignment.Center) {
-                Text("Tidak ada lagu dobel 👍", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("No duplicate songs 👍", color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             return@Scaffold
         }
         LazyColumn(Modifier.padding(pad).fillMaxSize()) {
             item {
                 Text(
-                    "Lagu dianggap sama bila judul & artis sama dan durasinya hampir sama. " +
-                        "Versi kualitas tertinggi (lossless > bit depth > sample rate > bitrate) disimpan; yang lain dicentang untuk dihapus.",
+                    "Songs count as the same when title & artist match and the length is nearly the same. " +
+                        "The best-quality version (lossless > bit depth > sample rate > bitrate) is kept; the others are ticked for deletion.",
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
                 )
@@ -91,10 +91,10 @@ fun DuplicatesScreen(vm: AppViewModel) {
     if (confirm) {
         AlertDialog(
             onDismissRequest = { confirm = false },
-            title = { Text("Hapus ${selected.size} file?") },
-            text = { Text("File akan dihapus permanen dari penyimpanan Walkman. File .lrc-nya dipindah ke versi yang disimpan bila perlu.") },
-            confirmButton = { TextButton(onClick = { confirm = false; vm.deleteSelectedDuplicates() }) { Text("Hapus", color = MaterialTheme.colorScheme.error) } },
-            dismissButton = { TextButton(onClick = { confirm = false }) { Text("Batal") } },
+            title = { Text("Delete ${selected.size} files?") },
+            text = { Text("The files are deleted permanently from the Walkman's storage. Their .lrc is moved to the kept version when needed.") },
+            confirmButton = { TextButton(onClick = { confirm = false; vm.deleteSelectedDuplicates() }) { Text("Delete", color = MaterialTheme.colorScheme.error) } },
+            dismissButton = { TextButton(onClick = { confirm = false }) { Text("Cancel") } },
         )
     }
 }
@@ -106,7 +106,7 @@ private fun DupRow(t: Track, keep: Boolean, checked: Boolean, onToggle: () -> Un
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (keep) {
-            Text("SIMPAN", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = Color.Black,
+            Text("KEEP", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = Color.Black,
                 modifier = Modifier.padding(horizontal = 6.dp).background(Color(0xFF7BD88F), RoundedCornerShape(4.dp)).padding(horizontal = 4.dp, vertical = 1.dp))
         } else {
             Checkbox(checked = checked, onCheckedChange = { onToggle() })

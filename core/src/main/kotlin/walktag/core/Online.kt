@@ -20,6 +20,9 @@ data class OnlineMeta(
     val genre: String = "",
     val durationSec: Double = 0.0,
     val coverUrl: String = "",
+    /** ID album di iTunes (0 = tidak diketahui), untuk mengambil daftar lagu satu album. */
+    val collectionId: Long = 0,
+    val discNo: String = "",
 )
 
 @Serializable
@@ -76,7 +79,18 @@ object ITunes {
         val primaryGenreName: String? = null,
         val trackTimeMillis: Long? = null,
         val artworkUrl100: String? = null,
+        val collectionId: Long? = null,
+        val discNumber: Int? = null,
+        val wrapperType: String? = null,
     )
+
+    /** Semua lagu dalam satu album iTunes, urut disk lalu nomor trek. */
+    fun albumTracks(collectionId: Long, country: String = "ID"): List<OnlineMeta> {
+        val url = "https://itunes.apple.com/lookup?id=$collectionId&entity=song&limit=200&country=${Http.enc(country)}"
+        val (code, body) = Http.getText(url)
+        if (code != 200) throw IOException("iTunes HTTP $code")
+        return parse(body).sortedWith(compareBy({ it.discNo.toIntOrNull() ?: 1 }, { it.trackNo.toIntOrNull() ?: 0 }))
+    }
 
     /** Cari lagu. [country] kode toko iTunes (ID, US, JP, ...). */
     fun search(term: String, country: String = "ID", limit: Int = 15): List<OnlineMeta> {
@@ -88,7 +102,7 @@ object ITunes {
     }
 
     fun parse(body: String): List<OnlineMeta> =
-        json.decodeFromString<Resp>(body).results.filter { !it.trackName.isNullOrBlank() }.map {
+        json.decodeFromString<Resp>(body).results.filter { !it.trackName.isNullOrBlank() && it.wrapperType != "collection" }.map {
             OnlineMeta(
                 title = it.trackName.orEmpty(),
                 artist = it.artistName.orEmpty(),
@@ -99,9 +113,81 @@ object ITunes {
                 genre = it.primaryGenreName.orEmpty(),
                 durationSec = (it.trackTimeMillis ?: 0) / 1000.0,
                 coverUrl = it.artworkUrl100?.replace("100x100bb", "600x600bb").orEmpty(),
+                collectionId = it.collectionId ?: 0,
+                discNo = it.discNumber?.toString().orEmpty(),
             )
         }
 }
+
+/** Menerapkan metadata album ke semua lagu di satu folder. */
+object AlbumApply {
+    /** Nomor trek lokal: dari tag ("3" atau "3/10"), atau dari nama file ("03 - Judul"). */
+    fun localTrackNo(t: Track): Int? =
+        t.trackNo.substringBefore('/').trim().toIntOrNull()
+            ?: NameGuess.fromFileName(t.fileName).trackNo.toIntOrNull()
+
+    /**
+     * Pasangkan tiap lagu lokal dengan lagu di daftar album online.
+     * Utamakan kemiripan judul (tag atau nama file); bila tidak ada yang mirip, pakai nomor trek
+     * asalkan durasinya tidak jauh beda. Satu lagu online hanya dipakai sekali.
+     */
+    fun match(local: List<Track>, online: List<OnlineMeta>): Map<String, OnlineMeta> {
+        val used = HashSet<OnlineMeta>()
+        val out = HashMap<String, OnlineMeta>()
+        fun durOk(t: Track, m: OnlineMeta, tol: Double) =
+            t.durationSec <= 0 || m.durationSec <= 0 || abs(t.durationSec - m.durationSec) <= tol
+        // 1) Judul mirip.
+        for (t in local) {
+            val title = t.title.ifBlank { NameGuess.fromFileName(t.fileName).title }
+            val best = online.filter { it !in used && durOk(t, it, 20.0) }
+                .map { it to Match.similarity(it.title, title) }
+                .filter { it.second >= 0.6 }
+                .maxByOrNull { it.second }?.first
+            if (best != null) { out[t.path] = best; used += best }
+        }
+        // 2) Nomor trek (rip vinyl sering beda durasi sedikit, jadi toleransinya longgar).
+        for (t in local) {
+            if (t.path in out) continue
+            val no = localTrackNo(t) ?: continue
+            val best = online.firstOrNull { it !in used && it.trackNo.toIntOrNull() == no && durOk(t, it, 30.0) }
+            if (best != null) { out[t.path] = best; used += best }
+        }
+        return out
+    }
+
+    /**
+     * Perubahan untuk satu lagu lain di album: field album selalu diseragamkan,
+     * judul/artis/no. trek hanya diisi bila kosong (atau judulnya cuma nama file).
+     */
+    fun editFor(t: Track, album: AlbumFields, matched: OnlineMeta?, cover: CoverChange): TagEdit {
+        val guess = NameGuess.fromFileName(t.fileName)
+        val titleIsGuess = t.title.isBlank() || t.title == t.baseName || t.title == guess.title
+        return TagEdit(
+            album = album.album.takeIf { it.isNotBlank() },
+            albumArtist = album.albumArtist.takeIf { it.isNotBlank() },
+            year = album.year.takeIf { it.isNotBlank() },
+            genre = album.genre.takeIf { it.isNotBlank() }
+                ?: matched?.genre?.takeIf { it.isNotBlank() && t.genre.isBlank() }?.let(Genres::tidy),
+            artist = when {
+                t.artist.isNotBlank() -> null
+                matched != null -> matched.artist
+                else -> album.artist.takeIf { it.isNotBlank() }
+            },
+            title = if (matched != null && titleIsGuess) matched.title else null,
+            trackNo = if (t.trackNo.isBlank()) (matched?.trackNo ?: guess.trackNo).takeIf { it.isNotBlank() } else null,
+            cover = cover,
+        )
+    }
+}
+
+/** Field yang sama untuk satu album. */
+data class AlbumFields(
+    val album: String,
+    val albumArtist: String,
+    val artist: String,
+    val year: String,
+    val genre: String,
+)
 
 object LrcLib {
     private const val BASE = "https://lrclib.net/api"

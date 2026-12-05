@@ -26,8 +26,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        // Buka aplikasi = cek file baru di folder musik.
-        if (hasStoragePermission() && vm.rootPath != null) vm.rescan()
+        // Opening the app scans for new files only when the last scan is older than the chosen interval.
+        if (hasStoragePermission() && vm.rootPath != null) vm.rescanIfDue()
     }
 
     fun hasStoragePermission() =
@@ -57,7 +57,7 @@ fun WalkTagTheme(content: @Composable () -> Unit) {
 @Composable
 fun App(vm: AppViewModel) {
     val permLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { r ->
-        if (r.values.all { it }) vm.rescan() else vm.message = "Izin penyimpanan dibutuhkan untuk membaca lagu"
+        if (r.values.all { it }) vm.rescanIfDue() else vm.message = "Storage permission is needed to read your songs"
     }
     val folderLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         if (uri != null) vm.onFolderPicked(uri)
@@ -72,5 +72,8 @@ fun App(vm: AppViewModel) {
         Screen.HOME -> HomeScreen(vm, onPickFolder = { folderLauncher.launch(null) })
         Screen.EDITOR -> vm.editor?.let { EditorScreen(vm, it) }
         Screen.DUPLICATES -> DuplicatesScreen(vm)
+        Screen.GENRES -> GenresScreen(vm)
+        Screen.BROKEN -> BrokenScreen(vm)
+        Screen.ORGANIZE -> OrganizeScreen(vm)
     }
 }

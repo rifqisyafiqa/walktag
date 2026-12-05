@@ -3,13 +3,26 @@
 Aplikasi Android untuk melengkapi metadata lagu di Sony Walkman NW-A100 series (NW-A105, Android 9).
 
 ## Fitur
-- Pilih folder musik (memori internal atau microSD). Setiap kali aplikasi dibuka, folder dipindai:
-  lagu yang judul/artis/album/cover/liriknya kosong ditandai, file baru diberi label **BARU**.
+- Pilih folder musik (memori internal atau microSD). Folder dipindai otomatis sesuai jadwal di Settings
+  (bawaan: seminggu sekali; bisa tiap dibuka, harian, bulanan, atau manual lewat ⟳). Lagu yang
+  judul/artis/album/cover/liriknya kosong ditandai, file baru diberi label **NEW**. Tampilan aplikasi berbahasa Inggris.
+- Setelah setiap perubahan, database pemutar musik langsung di-update: media library Android
+  (Sony Music player dan kebanyakan pemutar) dan, bila dipilih di Settings, Poweramp diminta memindai ulang.
 - Editor tag: judul, artis, album, artis album, tahun, no. trek, genre.
 - Cover: dari galeri atau dari iTunes (diubah ke JPEG baseline ≤600 px agar tampil di Walkman).
 - Lirik dari LRCLIB (bertimestamp bila ada), disimpan sebagai `NamaLagu.lrc` di folder yang sama
   (format yang dibaca aplikasi Music player Walkman) dan disematkan di tag.
 - Lengkapi otomatis: isi yang kosong saja, hanya bila hasil online cocok (judul, artis, durasi).
+  Lagu yang sudah pernah dicari dicatat; folder yang sudah selesai dicek dilewati pada percobaan berikutnya.
+  Hanya lagu baru atau yang berubah yang dicari lagi (gangguan koneksi tidak dihitung). Riwayat bisa dihapus
+  di Pengaturan, atau centang "Cek ulang yang sudah pernah dicari".
+- Cover & lirik dicari dulu di folder lagu (cover.jpg/front.jpg, .txt/.lrc bernama sama), baru ditawarkan dari internet.
+- Terapkan album hasil online ke semua lagu di folder yang sama; genre ikut diisi.
+- Rapikan genre: ejaan/bahasa berbeda untuk genre yang sama disatukan (opsional: subgenre ke induknya).
+- File rusak: file yang tidak bisa dibuka, plus penanda **May not play** (durasi 0, terpotong, data kosong).
+  Bisa hapus file rusak saja, atau seluruh folder yang berisi file rusak (konfirmasi menyebut lagu bagus yang ikut terhapus).
+- Organize folders: susun ulang jadi `Artist/Album/lagu` (album artist dulu, "Various Artists" untuk kompilasi,
+  subfolder CD1/Disc 2 dipertahankan, lirik & cover ikut). Selalu tampil pratinjau dulu; file tidak pernah ditimpa.
 - Lagu dobel: judul+artis sama dan durasi hampir sama; versi kualitas tertinggi disimpan
   (lossless > bit depth > sample rate > bitrate), sisanya dihapus setelah konfirmasi.
 

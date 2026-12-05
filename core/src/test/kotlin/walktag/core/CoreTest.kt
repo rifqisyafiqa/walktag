@@ -148,6 +148,205 @@ class CoreTest {
         assertTrue(third.newPaths.isEmpty())
     }
 
+    @Test fun autoSkipsCheckedFolders() {
+        fun tr(path: String, mod: Long = 1) = Track(path = path, size = 10, lastModified = mod)
+        val a1 = tr("/m/A/1.mp3"); val a2 = tr("/m/A/2.mp3"); val b1 = tr("/m/B/1.mp3")
+        var c = LibraryCache(root = "/m", tracks = listOf(a1, a2, b1))
+        // Belum ada yang dicek: semua dicari, urut per folder.
+        assertEquals(listOf(a1, a2, b1), Library.planAuto(c, listOf(b1, a1, a2)).pending)
+        // Folder A selesai dicek: seluruh folder dilewati.
+        c = Library.markChecked(c, listOf(a1, a2))
+        val p = Library.planAuto(c, listOf(a1, a2, b1))
+        assertEquals(listOf(b1), p.pending)
+        assertEquals(1, p.doneFolders)
+        assertEquals(1, p.pendingFolders)
+        // Lagu baru di folder A, atau lagu yang berubah, tetap dicari; sisanya tidak.
+        val a3 = tr("/m/A/3.mp3"); val a2b = a2.copy(lastModified = 2)
+        assertEquals(listOf(a2b, a3), Library.planAuto(c, listOf(a1, a2b, a3)).pending)
+        // Cek ulang paksa dan lupakan riwayat per folder.
+        assertEquals(3, Library.planAuto(c, listOf(a1, a2, b1), recheck = true).pending.size)
+        c = Library.markChecked(c, listOf(b1))
+        val forgotA = Library.forgetChecked(c, "/m/A")
+        assertEquals(listOf(a1, a2), Library.planAuto(forgotA, listOf(a1, a2, b1)).pending)
+        assertTrue(Library.forgetChecked(c).checked.isEmpty())
+    }
+
+    @Test fun cacheJsonKeepsChecked() {
+        val f = File(dir, "lib.json")
+        val c = LibraryCache(root = "/m", checked = mapOf("/m/A/1.mp3" to 5L))
+        Library.saveCache(f, c)
+        assertEquals(c.checked, Library.loadCache(f).checked)
+        // Cache versi lama (tanpa field baru) tetap terbaca.
+        f.writeText("""{"root":"/m","tracks":[],"seen":["/m/x.mp3"],"fresh":[]}""")
+        assertEquals(setOf("/m/x.mp3"), Library.loadCache(f).seen)
+    }
+
+    @Test fun albumApplyMatchesFolder() {
+        fun tr(name: String, dur: Double, title: String = "", no: String = "") =
+            Track(path = "/m/Slint/1991 – Spiderland/$name", size = 1, lastModified = 1, title = title, trackNo = no, durationSec = dur)
+        fun om(no: Int, title: String, dur: Double) =
+            OnlineMeta(title = title, artist = "Slint", album = "Spiderland", trackNo = "$no", durationSec = dur, collectionId = 7)
+        val online = listOf(
+            om(1, "Breadcrumb Trail", 355.0), om(2, "Nosferatu Man", 335.0), om(3, "Don, Aman", 386.0),
+            om(4, "Washer", 530.0), om(5, "For Dinner...", 306.0), om(6, "Good Morning, Captain", 459.0),
+        )
+        val local = listOf(
+            tr("01 - Breadcrumb Trail.flac", 360.0),
+            tr("03 - Don, Aman.flac", 390.0),
+            tr("04 - Washer.flac", 545.0, title = "Washer - vinyl", no = "4"),
+            tr("05 - For Dinner....flac", 310.0),
+            tr("06 - track six.flac", 470.0), // judul tak mirip → nomor trek
+        )
+        val m = AlbumApply.match(local, online)
+        assertEquals("Breadcrumb Trail", m[local[0].path]?.title)
+        assertEquals("Don, Aman", m[local[1].path]?.title)
+        assertEquals("Washer", m[local[2].path]?.title)
+        assertEquals("For Dinner...", m[local[3].path]?.title)
+        assertEquals("Good Morning, Captain", m[local[4].path]?.title)
+
+        val fields = AlbumFields("Spiderland", "Slint", "Slint", "1991", "Rock")
+        val e1 = AlbumApply.editFor(local[4], fields, m[local[4].path], CoverChange.Keep)
+        assertEquals("Good Morning, Captain", e1.title, "judul dari nama file diganti judul album")
+        assertEquals("6", e1.trackNo)
+        assertEquals("Spiderland", e1.album); assertEquals("Slint", e1.artist)
+        val e2 = AlbumApply.editFor(local[2], fields, m[local[2].path], CoverChange.Keep)
+        assertEquals(null, e2.title, "judul yang sudah diisi pengguna tidak ditimpa")
+        assertEquals(null, e2.trackNo)
+        assertEquals("1991", e2.year)
+        // Genre di editor kosong → pakai genre dari daftar lagu album online.
+        val noGenre = fields.copy(genre = "")
+        val e3 = AlbumApply.editFor(local[0], noGenre, m[local[0].path]!!.copy(genre = "Post-Rock"), CoverChange.Keep)
+        assertEquals("Post-Rock", e3.genre)
+    }
+
+    @Test fun parseItunesAlbumLookup() {
+        val body = """{"resultCount":2,"results":[
+            {"wrapperType":"collection","collectionId":7,"collectionName":"Spiderland","artistName":"Slint"},
+            {"wrapperType":"track","trackName":"Washer","artistName":"Slint","collectionName":"Spiderland","collectionId":7,"trackNumber":4,"discNumber":1}]}"""
+        val r = ITunes.parse(body).single()
+        assertEquals(7L, r.collectionId)
+        assertEquals("4", r.trackNo)
+        assertEquals("1", r.discNo)
+    }
+
+    @Test fun genresFromWalkman() {
+        // Daftar genre asli di NW-A105 pengguna (MediaStore).
+        val real = listOf(
+            "Alternativ und Indie", "Hip-Hop/Rap", "Hip Hop", "Rap", "Experimental | Dub", "Soul", "Jazz, Reggae", "Pop",
+            "Pop, Soul, R&B", "Hip-Hop", "Alternative & Indie", "Rap/Hip Hop", "Electronic", "Électronique", "Glitch Hop",
+            "Indie-Pop, Electro-Pop, Dream-Pop", "R&B", "Alternatif et Indé", "Hip-Hop | Ambient", "Hip-Hop | Rap",
+            "Experimental Hip Hop", "Soul/Funk/R&B", "Rap/Hip-Hop", "Latin Alternative", "Reggae", "Trip Hop", "Rock", "Metal",
+            "Pop/Rock", "Dub", "Dance", "Miscellaneous", "K-Pop", "Indie Pop", "Folk/Americana", "Folk / Indie",
+            "Folk-rock, Indie folk", "Folk-Rock, Indie Folk", "Indie Folk", "Drone / Dark Ambient", "Post-rock", "Post-Rock",
+            "Score", "Alternative", "Indiefolk, Psychedelicpop, Dreampop", "Electronic, Pop",
+            "Psychedelic Rock, Neo-Psychedelia, Psychedelic Pop", "Indie Rock", "RnB, Pop, Alternative-RnB",
+            "Experimental Folk Accoustic", "Other", "Grunge", "Art Pop", "Math Rock", "R&B/Soul", "Horrorcore",
+            "Industrial Hip Hop", "Grime", "Indie", "Post-Punk, Shoegaze", "Death Metal", "Nas", "Trap",
+            "Alternative; Rap/Hip Hop", "Hip hop", "Drain", "Hip Hop/Rap", "ヒップホップ", "Hard Rock", "Alternativo & Indie", "Folk", "Eletrônica",
+        )
+        // Hanya beda tulisan/bahasa → selalu disatukan.
+        for (g in listOf("Hip Hop", "Rap", "Hip-Hop", "Rap/Hip Hop", "Hip-Hop | Rap", "Rap/Hip-Hop", "Hip hop", "Hip Hop/Rap", "ヒップホップ"))
+            assertEquals("Hip-Hop/Rap", Genres.same(g), g)
+        for (g in listOf("Alternativ und Indie", "Alternative & Indie", "Alternatif et Indé", "Alternativo & Indie"))
+            assertEquals("Alternative", Genres.same(g), g)
+        assertEquals("Electronic", Genres.same("Électronique")); assertEquals("Electronic", Genres.same("Eletrônica"))
+        assertEquals("R&B/Soul", Genres.same("Soul/Funk/R&B")); assertEquals("Soundtrack", Genres.same("Score"))
+        assertEquals("Other", Genres.same("Miscellaneous"))
+        // Subgenre → induk.
+        assertEquals("Rock", Genres.family("Post-Rock")); assertEquals("Rock", Genres.family("Math Rock"))
+        assertEquals("Folk", Genres.family("Folk-rock, Indie folk")); assertEquals("Hip-Hop/Rap", Genres.family("Horrorcore"))
+        assertEquals("Electronic", Genres.family("Trip Hop")); assertEquals("Reggae", Genres.family("Dub"))
+        assertEquals("Alternative", Genres.family("Indie Pop")); assertEquals("Metal", Genres.family("Death Metal"))
+
+        val grouped = Genres.plan(real).associate { it.from to it.to }
+        val after = real.map { grouped[it] ?: it }.toSet()
+        println("Genre setelah dirapikan (${real.size} → ${after.size}): ${after.sorted()}")
+        assertTrue(after.size <= 16, "genre harus jauh lebih sedikit: $after")
+        // Tanpa pengelompokan subgenre: hanya ejaan yang disatukan, Post-rock + Post-Rock jadi satu.
+        val exactOnly = Genres.plan(real, groupSubgenres = false).associate { it.from to it.to }
+        assertEquals(exactOnly["Post-rock"] ?: "Post-rock", exactOnly["Post-Rock"] ?: "Post-Rock")
+        assertEquals(null, exactOnly["Indie Rock"])
+    }
+
+    @Test fun localAssets() {
+        val d = File(dir, "assets/Album").apply { mkdirs() }
+        File(d, "back.jpg").writeBytes(ByteArray(2048)); File(d, "booklet 01.jpg").writeBytes(ByteArray(2048))
+        assertEquals(null, LocalAssets.coverFor(d), "back/booklet bukan cover")
+        File(d, "Cover.JPG").writeBytes(ByteArray(2048))
+        assertEquals("Cover.JPG", LocalAssets.coverFor(d)?.name)
+        val disc = File(d, "CD1").apply { mkdirs() }
+        assertEquals("Cover.JPG", LocalAssets.coverFor(disc)?.name, "folder CD1 memakai cover induk")
+        val song = File(d, "01 - Lagu.flac").apply { writeBytes(ByteArray(10)) }
+        assertEquals(null, LocalAssets.lyricsFor(song))
+        File(d, "foo_dr.txt").writeText("bukan\nlirik")
+        assertEquals(null, LocalAssets.lyricsFor(song), "txt lain tidak dipakai")
+        File(d, "01 - Lagu.txt").writeText("﻿baris satu\nbaris dua\n")
+        assertEquals("baris satu\nbaris dua", LocalAssets.lyricsFor(song))
+    }
+
+    @Test fun organizerPlan() {
+        val root = File(dir, "org/Music").apply { mkdirs() }
+        val r = root.absolutePath.replace('\\', '/')
+        fun song(rel: String, title: String, artist: String, album: String, albumArtist: String = ""): Track {
+            val f = File(root, rel).apply { parentFile.mkdirs(); writeBytes(ByteArray(10)) }
+            return Track(f.absolutePath.replace('\\', '/'), 10, 0, title = title, artist = artist, album = album, albumArtist = albumArtist)
+        }
+        // A downloaded album folder with a cover and lyrics: whole folder moves and is renamed.
+        val ok1 = song("Downloads/Radiohead - OK Computer (1997) [FLAC]/01 Airbag.flac", "Airbag", "Radiohead", "OK Computer")
+        val ok2 = song("Downloads/Radiohead - OK Computer (1997) [FLAC]/02 Paranoid Android.flac", "Paranoid Android", "Radiohead", "OK Computer")
+        File(root, "Downloads/Radiohead - OK Computer (1997) [FLAC]/cover.jpg").writeBytes(ByteArray(5))
+        File(root, "Downloads/Radiohead - OK Computer (1997) [FLAC]/01 Airbag.lrc").writeText("[00:01.00]x")
+        // Loose songs in the root, with feat. and a mixed-case artist that already has a folder.
+        File(root, "radiohead").mkdirs()
+        val feat = song("Drake - Take Care.mp3", "Take Care", "Drake feat. Rihanna", "Take Care")
+        val loose = song("Creep.mp3", "Creep", "Radiohead", "Pablo Honey")
+        // Compilation without album artist.
+        val c1 = song("Mix/a.mp3", "A", "Artist One", "Summer Hits")
+        val c2 = song("Mix/b.mp3", "B", "Artist Two", "Summer Hits")
+        val c3 = song("Mix/c.mp3", "C", "Artist Three", "Summer Hits")
+        // Disc folders stay as subfolders.
+        val d1 = song("Pink Floyd - The Wall/CD1/01.flac", "In the Flesh?", "Pink Floyd", "The Wall")
+        // Already in place, and missing tags.
+        val done = song("Slint/Spiderland/01 Breadcrumb Trail.flac", "Breadcrumb Trail", "Slint", "Spiderland")
+        val untagged = song("unknown.mp3", "", "", "")
+        // Illegal characters.
+        val acdc = song("x/Back In Black.mp3", "Back In Black", "AC/DC", "Back In Black: Remastered?")
+
+        val plan = Organizer.plan(root, listOf(ok1, ok2, feat, loose, c1, c2, c3, d1, done, untagged, acdc))
+        val byTrack = plan.groups.flatMap { g -> g.tracks.map { it.path to g } }.toMap()
+
+        val okc = byTrack.getValue(ok1.path)
+        assertTrue(okc.wholeFolder)
+        assertEquals("$r/radiohead/OK Computer", okc.target, "existing folder spelling is kept")
+        assertTrue(okc.extras.any { it.endsWith("cover.jpg") } && okc.extras.any { it.endsWith(".lrc") })
+        assertEquals("$r/Drake/Take Care", byTrack.getValue(feat.path).target)
+        assertEquals("$r/radiohead/Pablo Honey", byTrack.getValue(loose.path).target)
+        assertFalse(byTrack.getValue(loose.path).wholeFolder, "music root is never moved")
+        assertEquals("$r/Various Artists/Summer Hits", byTrack.getValue(c1.path).target)
+        assertEquals("$r/Pink Floyd/The Wall/CD1", byTrack.getValue(d1.path).target)
+        assertEquals("$r/AC_DC/Back In Black_ Remastered_", byTrack.getValue(acdc.path).target)
+        assertEquals(1, plan.inPlace)
+        assertEquals(done.path !in byTrack, true)
+        assertEquals("No album tag", plan.skipped.single { it.track == untagged }.reason)
+
+        // A file with the same name already at the destination is skipped, not overwritten.
+        File(root, "radiohead/Pablo Honey").mkdirs(); File(root, "radiohead/Pablo Honey/Creep.mp3").writeBytes(ByteArray(3))
+        val again = Organizer.plan(root, listOf(loose))
+        assertTrue(again.groups.isEmpty())
+        assertTrue(again.skipped.single().reason.startsWith("A file with this name"))
+    }
+
+    @Test fun playability() {
+        val f = File(dir, "play/zero.flac").apply { parentFile.mkdirs(); writeBytes(ByteArray(2_000_000)) }
+        val base = Track(f.path, f.length(), 0, durationSec = 200.0, sampleRate = 44100, bitDepth = 16, lossless = true)
+        assertNotNull(Playability.check(f, base), "tiny data for 200 s of CD audio")
+        assertEquals("No audio length (0:00)", Playability.check(f, base.copy(durationSec = 0.0)))
+        val big = base.copy(size = 2_000_000, durationSec = 20.0)
+        assertEquals("Audio data is empty (all zeros)", Playability.check(f, big))
+        val noisy = File(dir, "play/ok.flac").apply { writeBytes(ByteArray(2_000_000) { (it * 31 + 7).toByte() }) }
+        assertEquals(null, Playability.check(noisy, big.copy(path = noisy.path)))
+    }
+
     @Test fun parseItunes() {
         val body = """{"resultCount":1,"results":[{"trackName":"Yellow","artistName":"Coldplay","collectionName":"Parachutes","releaseDate":"2000-06-26T07:00:00Z","trackNumber":5,"primaryGenreName":"Alternative","trackTimeMillis":266773,"artworkUrl100":"https://x/100x100bb.jpg"}]}"""
         val m = ITunes.parse(body).single()

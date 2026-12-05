@@ -95,7 +95,7 @@ object TagIO {
                 lossless = base.lossless || runCatching { h.isLossless }.getOrDefault(false) ||
                     runCatching { h.encodingType + " " + h.format }.getOrDefault("").contains("alac", ignoreCase = true),
                 format = runCatching { h.format }.getOrNull()?.takeIf { it.isNotBlank() } ?: base.format,
-            )
+            ).let { it.copy(playIssue = Playability.check(f, it), probed = true) }
         } catch (e: Throwable) {
             base.copy(readError = e.message ?: e.javaClass.simpleName)
         }

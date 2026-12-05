@@ -9,34 +9,63 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import walktag.core.AlbumApply
+import walktag.core.AlbumFields
 import walktag.core.Cover
 import walktag.core.CoverChange
 import walktag.core.DuplicateGroup
 import walktag.core.Duplicates
+import walktag.core.Genres
 import walktag.core.Http
 import walktag.core.ITunes
 import walktag.core.Library
 import walktag.core.LibraryCache
+import walktag.core.LocalAssets
 import walktag.core.Lrc
 import walktag.core.LrcLib
+import walktag.core.LyricsResult
 import walktag.core.Match
 import walktag.core.Missing
 import walktag.core.NameGuess
 import walktag.core.OnlineMeta
-import walktag.core.LyricsResult
+import walktag.core.Organizer
 import walktag.core.TagEdit
 import walktag.core.TagIO
 import walktag.core.Track
 import java.io.File
 
-enum class Screen { HOME, EDITOR, DUPLICATES }
-enum class Filter(val label: String) { INCOMPLETE("Belum lengkap"), NEW("Baru"), ALL("Semua") }
+enum class Screen { HOME, EDITOR, DUPLICATES, GENRES, BROKEN, ORGANIZE }
 
-class Settings(ctx: Context) {
+/** A folder that holds corrupt files (files that can't be opened as audio). */
+class BrokenFolder(val folder: String, val broken: List<Track>, val audioCount: Int) {
+    val brokenBytes: Long get() = broken.sumOf { it.size }
+    val goodCount: Int get() = audioCount - broken.size
+    /** Most songs are broken → deleting the whole folder makes sense. */
+    val suggestFolder: Boolean get() = broken.size * 2 >= audioCount
+}
+
+/** The file can't be read as audio (corrupt / wrong format); the original is left untouched. */
+class InvalidAudio(msg: String?) : java.io.IOException(msg)
+enum class Filter(val label: String) { INCOMPLETE("Incomplete"), NEW("New"), ALL("All") }
+
+/** The music player whose library is kept up to date after every change. */
+enum class Player(val label: String, val pkg: String?, val note: String) {
+    SONY("Sony Music player", Storage.SONY_PLAYER, "Reads Android's media library, which is updated right after each change."),
+    POWERAMP("Poweramp", Storage.POWERAMP, "Poweramp is asked to rescan changed files right after each change."),
+    OTHER("Other player", null, "Android's media library is updated after each change; most players read it."),
+}
+
+/** How often the music folder is scanned automatically when the app is opened. */
+val SCAN_CHOICES = listOf(0 to "Every time the app opens", 1 to "Once a day", 7 to "Once a week", 30 to "Once a month", -1 to "Only when I tap ⟳")
+
+class Settings(private val ctx: Context) {
     private val p = ctx.getSharedPreferences("settings", Context.MODE_PRIVATE)
     var country: String
         get() = p.getString("country", "ID")!!
@@ -47,13 +76,24 @@ class Settings(ctx: Context) {
     var embedLyrics: Boolean
         get() = p.getBoolean("embedLyrics", true)
         set(v) = p.edit().putBoolean("embedLyrics", v).apply()
-    /** Lagu tanpa lirik tidak dianggap "belum lengkap" (banyak lagu instrumental / lirik tak tersedia). */
+    /** Songs without lyrics count as "incomplete" (off: many songs are instrumental / have no lyrics online). */
     var requireLyrics: Boolean
         get() = p.getBoolean("requireLyrics", true)
         set(v) = p.edit().putBoolean("requireLyrics", v).apply()
+    /** Days between automatic scans; 0 = every open, -1 = manual only. */
+    var scanEveryDays: Int
+        get() = p.getInt("scanEveryDays", 7)
+        set(v) = p.edit().putInt("scanEveryDays", v).apply()
+    var lastScan: Long
+        get() = p.getLong("lastScan", 0)
+        set(v) = p.edit().putLong("lastScan", v).apply()
+    var player: Player
+        get() = p.getString("player", null)?.let { runCatching { Player.valueOf(it) }.getOrNull() }
+            ?: if (Storage(ctx).isInstalled(Storage.SONY_PLAYER)) Player.SONY else Player.OTHER
+        set(v) = p.edit().putString("player", v.name).apply()
 }
 
-/** Isi form editor untuk satu lagu. */
+/** Editor form for one song. */
 class EditorState(val track: Track) {
     var title by mutableStateOf(track.title)
     var artist by mutableStateOf(track.artist)
@@ -69,12 +109,21 @@ class EditorState(val track: Track) {
     var metaResults by mutableStateOf<List<OnlineMeta>?>(null)
     var lyricResults by mutableStateOf<List<LyricsResult>?>(null)
     var dirty by mutableStateOf(false)
+    /** The online result picked last (used to fetch the album's track list). */
+    var pickedMeta by mutableStateOf<OnlineMeta?>(null)
+    /** On save, also apply album / album artist / year / genre / cover to the other songs in this folder. */
+    var applyToFolder by mutableStateOf(false)
+    /** Shown when cover/lyrics were filled from files in the song's folder. */
+    var localNote by mutableStateOf<String?>(null)
 }
 
 class AppViewModel(app: Application) : AndroidViewModel(app) {
     val storage = Storage(app)
     val settings = Settings(app)
     private val cacheFile = File(app.filesDir, "library.json")
+    /** Edited copies + target journal (app-private storage, not cleared like cache). */
+    private val pendingDir = File(app.filesDir, "pending").apply { mkdirs() }
+    private val processStart = System.currentTimeMillis() - 1000
 
     var screen by mutableStateOf(Screen.HOME)
     var rootPath by mutableStateOf(storage.rootPath)
@@ -89,14 +138,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     var duplicates by mutableStateOf<List<DuplicateGroup>>(emptyList())
     var dupSelected by mutableStateOf<Set<String>>(emptySet())
     var batch by mutableStateOf<String?>(null)
-    /** Salinan state dari pengaturan supaya daftar langsung berubah saat diganti. */
+    /** Mirrors the setting so the list updates as soon as it changes. */
     var requireLyrics by mutableStateOf(settings.requireLyrics)
+    var lastScan by mutableStateOf(settings.lastScan)
+    /** Bumped whenever the "already searched" history changes, so the UI recounts. */
+    var checkedVersion by mutableStateOf(0)
     private var batchJob: Job? = null
     private var cache = LibraryCache()
 
     init {
         TagIO.configure(android = true)
-        Http.userAgent = "WalkTag/0.1 (Android)"
+        Http.userAgent = "WalkTag/0.4 (Android)"
         viewModelScope.launch(Dispatchers.IO) {
             cache = Library.loadCache(cacheFile)
             if (cache.root == rootPath) withContext(Dispatchers.Main) { tracks = cache.tracks; fresh = cache.fresh }
@@ -124,23 +176,64 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         rescan()
     }
 
+    /** A rescan postponed because something is writing files. */
+    private var rescanPending = false
+    private var scanJob: Job? = null
+
+    /** Work that writes/deletes files: wait for a running scan first. */
+    private fun launchBatch(block: suspend kotlinx.coroutines.CoroutineScope.() -> Unit): Job {
+        val scan = scanJob
+        return viewModelScope.launch {
+            if (scan?.isActive == true) { batch = "Waiting for the scan to finish…"; scan.join() }
+            block()
+        }
+    }
+
+    /** Called when the app is opened: scan only when the last scan is older than the chosen interval. */
+    fun rescanIfDue() {
+        if (rootPath == null) return
+        val days = settings.scanEveryDays
+        val last = settings.lastScan
+        val due = last == 0L || days == 0 || days > 0 && System.currentTimeMillis() - last >= days * 86_400_000L
+        if (due) rescan()
+        else if (batchJob?.isActive != true) viewModelScope.launch(Dispatchers.IO) {
+            val n = runCatching { recoverPending() }.getOrDefault(0)
+            if (n > 0) withContext(Dispatchers.Main) { message = "$n file(s) restored from an interrupted save" }
+        }
+    }
+
     fun rescan() {
         val root = rootPath ?: return
         if (scanning) return
+        // Don't scan while files are being overwritten: a half-written file could look corrupt.
+        if (batchJob?.isActive == true) {
+            if (!rescanPending) {
+                rescanPending = true
+                val job = batchJob
+                viewModelScope.launch { job?.join(); rescanPending = false; rescan() }
+            }
+            return
+        }
         scanning = true
-        viewModelScope.launch {
+        scanJob = viewModelScope.launch {
             try {
                 val res = withContext(Dispatchers.IO) {
+                    val recovered = recoverPending()
+                    if (recovered > 0) withContext(Dispatchers.Main) { message = "$recovered file(s) restored from an interrupted save" }
                     Library.scan(File(root), cache) { d, t -> if (d % 10 == 0 || d == t) progress = d to t }
-                        .also { Library.saveCache(cacheFile, it.cache) }
                 }
-                cache = res.cache
+                // Songs checked while the scan was running must stay in the history.
+                cache = res.cache.copy(checked = cache.checked + res.cache.checked)
+                saveCacheNow()
                 tracks = res.tracks
                 fresh = res.fresh
-                if (res.newPaths.isNotEmpty()) message = "${res.newPaths.size} lagu baru terdeteksi"
-                if (res.tracks.isEmpty()) message = "Tidak ada file musik di folder ini"
+                lastScan = System.currentTimeMillis(); settings.lastScan = lastScan
+                if (res.newPaths.isNotEmpty()) message = "${res.newPaths.size} new song(s) found"
+                val broken = res.tracks.count { it.readError != null || it.playIssue != null }
+                if (broken > 0 && res.newPaths.isEmpty()) message = "$broken file(s) are corrupt or may not play. Tap the red bar to review."
+                if (res.tracks.isEmpty()) message = "No music files in this folder"
             } catch (e: Throwable) {
-                message = "Gagal memindai: ${e.message}"
+                message = "Scan failed: ${e.message}"
             } finally {
                 scanning = false
             }
@@ -152,9 +245,32 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         tracks = tracks.filter { it.path !in removed }.map { byPath[it.path] ?: it }
         fresh = fresh - removed - handled
         cache = cache.copy(tracks = tracks, fresh = fresh, seen = cache.seen - removed)
-        val snapshot = cache
-        viewModelScope.launch(Dispatchers.IO) { Library.saveCache(cacheFile, snapshot) }
+        saveCacheNow()
+        refreshPlayer()
     }
+
+    // ---------------- Music player ----------------
+
+    var player by mutableStateOf(settings.player)
+    private var playerJob: Job? = null
+
+    /**
+     * Android's media library is updated per file right after each save ([Storage.mediaScan]).
+     * Poweramp keeps its own library: ask it to rescan once changes settle (one request per batch).
+     */
+    private fun refreshPlayer() {
+        if (player != Player.POWERAMP) return
+        playerJob?.cancel()
+        playerJob = viewModelScope.launch {
+            delay(if (batchJob?.isActive == true) 15_000 else 2_000)
+            withContext(Dispatchers.IO) { storage.powerampRescan() }
+        }
+    }
+
+    fun choosePlayer(p: Player) { player = p; settings.player = p }
+
+    /** Players from [Player] that are installed (plus "Other"). */
+    fun availablePlayers(): List<Player> = Player.entries.filter { it.pkg == null || storage.isInstalled(it.pkg) }
 
     // ---------------- Editor ----------------
 
@@ -169,8 +285,30 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 val lyr = if (lrc.exists()) runCatching { lrc.readText().removePrefix("﻿") }.getOrDefault("") else TagIO.readEmbeddedLyrics(f)
                 val cover = TagIO.readCover(f)?.let { Images.decodeThumb(it) }
                 withContext(Dispatchers.Main) { st.lyrics = lyr.replace("\r\n", "\n"); st.coverBitmap = cover }
+                // No lyrics/cover yet? Use what's already in the song's folder (saved only on SAVE).
+                val notes = mutableListOf<String>()
+                if (lyr.isBlank()) {
+                    val txt = LocalAssets.lrcAnyCase(f)?.let { runCatching { it.readText().removePrefix("﻿") }.getOrNull() }
+                        ?: LocalAssets.lyricsFor(f)
+                    if (!txt.isNullOrBlank()) {
+                        withContext(Dispatchers.Main) { st.lyrics = txt.replace("\r\n", "\n"); st.dirty = true }
+                        notes += "lyrics"
+                    }
+                }
+                if (cover == null && t.readError == null) {
+                    val img = f.parentFile?.let { LocalAssets.coverFor(it) }
+                    val c = img?.let { runCatching { Images.toWalkmanCover(it.readBytes()) }.getOrNull() }
+                    if (c != null) {
+                        val thumb = Images.decodeThumb(c.bytes)
+                        withContext(Dispatchers.Main) { st.coverChange = CoverChange.Set(c); st.coverBitmap = thumb; st.dirty = true }
+                        notes += "cover (${img.name})"
+                    }
+                }
+                if (notes.isNotEmpty()) withContext(Dispatchers.Main) {
+                    st.localNote = "Found in the song's folder: ${notes.joinToString(" & ")}. Tap SAVE to add it."
+                }
             }
-            // Isi kosong dengan tebakan nama file (belum disimpan sampai pengguna menekan Simpan).
+            // Fill blanks with a guess from the file name (not saved until the user taps Save).
             if (t.title.isBlank()) {
                 val g = NameGuess.fromFileName(t.fileName)
                 st.title = g.title
@@ -183,11 +321,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun closeEditor() { editor = null; screen = Screen.HOME }
 
+    /** Other songs in the same folder (one album). */
+    fun folderSiblings(t: Track): List<Track> {
+        val folder = Library.folderOf(t.path)
+        return tracks.filter { it.path != t.path && Library.folderOf(it.path) == folder }
+    }
+
     fun setCoverFromBytes(bytes: ByteArray) {
         val st = editor ?: return
         viewModelScope.launch {
             val cover = withContext(Dispatchers.Default) { Images.toWalkmanCover(bytes) }
-            if (cover == null) { message = "Gambar tidak bisa dibaca"; return@launch }
+            if (cover == null) { message = "Couldn't read the image"; return@launch }
             st.coverChange = CoverChange.Set(cover)
             st.coverBitmap = Images.decodeThumb(cover.bytes)
             st.dirty = true
@@ -199,7 +343,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             val bytes = withContext(Dispatchers.IO) {
                 runCatching { getApplication<Application>().contentResolver.openInputStream(uri)?.use { it.readBytes() } }.getOrNull()
             }
-            if (bytes == null) message = "Gagal membuka gambar" else setCoverFromBytes(bytes)
+            if (bytes == null) message = "Couldn't open the image" else setCoverFromBytes(bytes)
         }
     }
 
@@ -212,15 +356,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val st = editor ?: return
         val term = listOf(st.artist, st.title).filter { it.isNotBlank() }.joinToString(" ")
             .ifBlank { NameGuess.fromFileName(st.track.fileName).let { "${it.artist} ${it.title}" } }
-        st.busy = "Mencari metadata…"
+        st.busy = "Searching tags…"
         viewModelScope.launch {
             try {
                 st.metaResults = withContext(Dispatchers.IO) {
                     ITunes.search(term, settings.country).ifEmpty { if (settings.country != "US") ITunes.search(term, "US") else emptyList() }
                 }
-                if (st.metaResults.isNullOrEmpty()) message = "Tidak ditemukan untuk \"$term\""
+                if (st.metaResults.isNullOrEmpty()) message = "Nothing found for \"$term\""
             } catch (e: Throwable) {
-                message = "Gagal mencari (cek WiFi): ${e.message}"
+                message = "Search failed (check Wi-Fi): ${e.message}"
             } finally { st.busy = null }
         }
     }
@@ -228,24 +372,30 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun applyMeta(m: OnlineMeta, withCover: Boolean) {
         val st = editor ?: return
         st.metaResults = null
+        st.pickedMeta = m
+        // An online result is one album: tick "whole folder" when the folder looks like a single album
+        // (other songs' album empty / the same). Mixed folders are not ticked automatically.
+        val sib = folderSiblings(st.track)
+        val albums = (sib + st.track).map { it.album.trim().lowercase() }.filter { it.isNotEmpty() }.toSet()
+        if (sib.isNotEmpty() && sib.size <= 60 && (albums - m.album.trim().lowercase()).size <= 1) st.applyToFolder = true
         st.title = m.title; st.artist = m.artist; st.album = m.album; st.albumArtist = m.albumArtist
         if (m.year.isNotBlank()) st.year = m.year
         if (m.trackNo.isNotBlank()) st.trackNo = m.trackNo
-        if (m.genre.isNotBlank()) st.genre = m.genre
+        if (m.genre.isNotBlank()) st.genre = Genres.tidy(m.genre)
         st.dirty = true
         if (withCover && m.coverUrl.isNotBlank()) {
-            st.busy = "Mengunduh cover…"
+            st.busy = "Downloading cover…"
             viewModelScope.launch {
                 val bytes = withContext(Dispatchers.IO) { runCatching { Http.get(m.coverUrl).takeIf { it.first == 200 }?.second }.getOrNull() }
                 st.busy = null
-                if (bytes == null) message = "Gagal mengunduh cover" else setCoverFromBytes(bytes)
+                if (bytes == null) message = "Couldn't download the cover" else setCoverFromBytes(bytes)
             }
         }
     }
 
     fun searchLyrics() {
         val st = editor ?: return
-        st.busy = "Mencari lirik…"
+        st.busy = "Searching lyrics…"
         viewModelScope.launch {
             try {
                 val list = withContext(Dispatchers.IO) {
@@ -253,9 +403,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     val others = runCatching { LrcLib.search(st.artist, st.title) }.getOrDefault(emptyList())
                     (listOfNotNull(exact) + others).filter { it.best.isNotBlank() }.distinctBy { it.id }.take(15)
                 }
-                if (list.isEmpty()) message = "Lirik tidak ditemukan" else st.lyricResults = list
+                if (list.isEmpty()) message = "No lyrics found" else st.lyricResults = list
             } catch (e: Throwable) {
-                message = "Gagal mencari lirik: ${e.message}"
+                message = "Lyrics search failed: ${e.message}"
             } finally { st.busy = null }
         }
     }
@@ -275,73 +425,282 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             lyrics = if (settings.embedLyrics) Lrc.toPlain(st.lyrics) else null,
             cover = st.coverChange,
         )
-        st.busy = "Menyimpan…"
+        st.busy = "Saving…"
         viewModelScope.launch {
             try {
                 val updated = withContext(Dispatchers.IO) {
                     saveTrack(st.track, edit, if (settings.writeLrc) Lrc.withHeader(st.lyrics, st.title, st.artist, st.album) else null)
                 }
                 updateTracks(listOf(updated), handled = setOf(updated.path))
-                message = "Tersimpan: ${updated.displayTitle}"
+                message = "Saved: ${updated.displayTitle}"
+                val siblings = if (st.applyToFolder) folderSiblings(st.track) else emptyList()
                 closeEditor()
+                if (siblings.isNotEmpty()) {
+                    val fields = AlbumFields(st.album, st.albumArtist, st.artist, st.year, st.genre)
+                    applyAlbum(siblings, fields, st.pickedMeta?.collectionId ?: 0, st.coverChange as? CoverChange.Set)
+                }
             } catch (e: Throwable) {
-                message = "Gagal menyimpan: ${e.message}"
+                message = "Couldn't save: " + explainError(st.track, e)
             } finally { st.busy = null }
         }
     }
 
+    /** A readable message for files that can't be read/written. */
+    private fun explainError(t: Track, e: Throwable): String =
+        if (t.readError != null || e is InvalidAudio)
+            "${t.fileName} is corrupt / not a valid ${t.ext.uppercase()} file. Copy it again from the original source."
+        else e.message ?: e.javaClass.simpleName
+
     /**
-     * Tulis tag ke salinan sementara, lalu timpa file asli (aman untuk microSD lewat SAF).
-     * [lrcText] null = .lrc tidak disentuh; kosong = hapus .lrc.
+     * Apply the album fields to the other songs in the folder. When the album was picked from iTunes,
+     * its track list fills empty titles/track numbers per file.
+     */
+    private fun applyAlbum(targets: List<Track>, fields: AlbumFields, collectionId: Long, cover: CoverChange.Set?) {
+        if (batchJob?.isActive == true) { message = "Wait for the current task to finish"; return }
+        batchJob = launchBatch {
+            var ok = 0; val broken = mutableListOf<String>(); val failed = mutableListOf<String>()
+            batch = "Fetching the album's track list…"
+            val online = if (collectionId > 0) withContext(Dispatchers.IO) {
+                runCatching { ITunes.albumTracks(collectionId, settings.country) }.getOrDefault(emptyList())
+            } else emptyList()
+            val matched = AlbumApply.match(targets.filter { it.readError == null }, online)
+            targets.forEachIndexed { i, t ->
+                batch = "Applying album ${i + 1}/${targets.size}: ${t.fileName}"
+                if (t.readError != null) { broken += t.fileName; return@forEachIndexed }
+                try {
+                    val edit = AlbumApply.editFor(t, fields, matched[t.path], cover ?: CoverChange.Keep)
+                    val r = withContext(Dispatchers.IO) { saveTrack(t, edit, null) }
+                    updateTracks(listOf(r), handled = setOf(r.path)); ok++
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: InvalidAudio) {
+                    broken += t.fileName
+                } catch (e: Throwable) {
+                    failed += "${t.fileName}: ${e.message}"
+                }
+            }
+            batch = null
+            message = buildString {
+                append("Album applied to ${ok + 1} songs")
+                if (broken.isNotEmpty()) append("; ${broken.size} corrupt file(s) skipped (copy again from source): ${broken.take(3).joinToString()}")
+                if (failed.isNotEmpty()) append("; failed: ${failed.first()}")
+            }
+        }
+    }
+
+    /** Finish overwrites that were interrupted (app killed/updated mid-save). */
+    private fun recoverPending(): Int {
+        var n = 0
+        // Only leftovers from an earlier process; saves running now are not touched.
+        pendingDir.listFiles { f -> f.name.endsWith(".target") && f.lastModified() < processStart }?.forEach { j ->
+            val tmp = File(j.path.removeSuffix(".target"))
+            val target = runCatching { j.readText().trim() }.getOrNull()
+            runCatching {
+                if (target != null && tmp.exists() && File(target).exists() && TagIO.read(tmp).readError == null) {
+                    storage.replaceWith(target, tmp)
+                    storage.mediaScan(listOf(target))
+                    n++
+                }
+            }
+            tmp.delete(); j.delete()
+        }
+        // Copies without a journal (failed before overwriting started) are discarded.
+        pendingDir.listFiles()?.filter { it.lastModified() < processStart && !it.name.endsWith(".target") && !File(it.path + ".target").exists() }?.forEach { it.delete() }
+        return n
+    }
+
+    /**
+     * Write tags to a temporary copy, then overwrite the original (safe for microSD through SAF).
+     * [lrcText] null = .lrc untouched; blank = delete the .lrc.
      */
     private fun saveTrack(t: Track, edit: TagEdit, lrcText: String?): Track {
         val src = File(t.path)
-        val tmp = File(getApplication<Application>().cacheDir, "edit-${System.nanoTime()}.${t.ext}")
+        val tmp = File(pendingDir, "edit-${System.nanoTime()}.${t.ext}")
+        val journal = File(tmp.path + ".target")
+        var keepForRecovery = false
         try {
             src.copyTo(tmp, overwrite = true)
             TagIO.write(tmp, edit)
+            // Make sure the result is still valid audio before replacing the original.
+            val check = TagIO.read(tmp)
+            if (check.readError != null) throw InvalidAudio(check.readError)
+            if (t.durationSec > 0 && kotlin.math.abs(check.durationSec - t.durationSec) > 5) throw InvalidAudio("length changed")
+            // Journal: if the app dies while overwriting, the overwrite is finished from this copy on next start.
+            journal.writeText(t.path)
+            keepForRecovery = true
             storage.replaceWith(t.path, tmp)
+            keepForRecovery = false
+        } catch (e: org.jaudiotagger.audio.exceptions.CannotReadException) {
+            throw InvalidAudio(e.message)
         } finally {
-            tmp.delete()
+            if (!keepForRecovery) { tmp.delete(); journal.delete() }
         }
         val lrcPath = Lrc.sidecarPath(t.path)
         if (lrcText != null) {
             if (lrcText.isBlank()) storage.delete(lrcPath) else storage.writeText(lrcPath, Lrc.normalize(lrcText))
         }
+        // Update the music player's library right away.
         storage.mediaScan(listOf(t.path, lrcPath))
         return TagIO.read(src)
     }
 
-    // ---------------- Lengkapi otomatis ----------------
+    // ---------------- Auto-complete ----------------
 
-    /** Cari tag/cover/lirik yang kosong untuk semua lagu yang tampil. Hanya mengisi yang kosong. */
-    fun autoComplete(targets: List<Track>, fillTags: Boolean, fillCover: Boolean, fillLyrics: Boolean) {
+    /** Already searched online (and the file hasn't changed since). */
+    fun isChecked(t: Track): Boolean = Library.isChecked(cache, t)
+
+    fun planAuto(targets: List<Track>, recheck: Boolean = false) = Library.planAuto(cache, targets, recheck)
+
+    /** Forget the history so "Auto-complete" searches every song again. */
+    fun forgetChecked() {
+        cache = Library.forgetChecked(cache)
+        checkedVersion++
+        saveCacheNow()
+        message = "History cleared; every song will be searched again"
+    }
+
+    /** One write queue: snapshots are saved in order and never overwrite each other. */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val saveQueue = Dispatchers.IO.limitedParallelism(1)
+
+    private fun saveCacheNow() {
+        val snapshot = cache
+        viewModelScope.launch(saveQueue) { Library.saveCache(cacheFile, snapshot) }
+    }
+
+    /** Offer to search online after the "from folder" step. */
+    class OnlineOffer(val targets: List<Track>, val fillTags: Boolean, val fillCover: Boolean, val fillLyrics: Boolean, val recheck: Boolean, val localDone: Int)
+    var onlineOffer by mutableStateOf<OnlineOffer?>(null)
+
+    /**
+     * Step 1: use covers & lyrics already in the song's folder (no internet).
+     * Step 2: offer to search the internet for what's still missing ([onlineOffer]).
+     */
+    fun autoComplete(targets: List<Track>, fillTags: Boolean, fillCover: Boolean, fillLyrics: Boolean, recheck: Boolean = false) {
         if (batchJob?.isActive == true) return
-        batchJob = viewModelScope.launch {
-            var ok = 0; var skipped = 0; var failed = 0
-            targets.forEachIndexed { i, t ->
-                batch = "Melengkapi ${i + 1}/${targets.size}: ${t.displayTitle}"
-                try {
-                    val r = withContext(Dispatchers.IO) { autoOne(t, fillTags, fillCover, fillLyrics) }
-                    if (r != null) { updateTracks(listOf(r), handled = setOf(r.path)); ok++ } else skipped++
-                } catch (e: Throwable) { failed++ }
+        batchJob = launchBatch {
+            var localOk = 0; var broken = 0
+            if (fillCover || fillLyrics) {
+                val need = targets.filter { it.readError == null && ((fillCover && !it.hasCover) || (fillLyrics && !it.hasLyrics)) }
+                need.forEachIndexed { i, t ->
+                    batch = "Checking folders ${i + 1}/${need.size}: ${t.displayTitle}"
+                    try {
+                        val r = withContext(Dispatchers.IO) { localOne(t, fillCover, fillLyrics) }
+                        if (r != null) { updateTracks(listOf(r), handled = setOf(r.path)); localOk++ }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: InvalidAudio) { broken++ } catch (e: Throwable) { }
+                }
             }
             batch = null
-            message = "Selesai: $ok dilengkapi, $skipped tidak ditemukan" + if (failed > 0) ", $failed gagal" else ""
+            // Latest version of each song, then see what's still missing.
+            val byPath = tracks.associateBy { it.path }
+            val remaining = targets.mapNotNull { byPath[it.path] }.filter {
+                it.readError == null && (
+                    (fillTags && (it.title.isBlank() || it.artist.isBlank() || it.album.isBlank() || it.genre.isBlank())) ||
+                        (fillCover && !it.hasCover) || (fillLyrics && !it.hasLyrics))
+            }
+            val pending = planAuto(remaining, recheck).pending
+            val local = "From folders: $localOk song(s) completed" + if (broken > 0) ", $broken corrupt" else ""
+            if (pending.isEmpty()) {
+                message = local + if (remaining.isEmpty()) ". Everything is complete." else ". The rest was already searched online."
+            } else {
+                onlineOffer = OnlineOffer(pending, fillTags, fillCover, fillLyrics, recheck, localOk)
+            }
+        }
+    }
+
+    /** Use cover/lyrics from the song's folder. Null when there's nothing to use. */
+    private fun localOne(t: Track, fillCover: Boolean, fillLyrics: Boolean): Track? {
+        val f = File(t.path)
+        var edit = TagEdit()
+        var lrc: String? = null
+        if (fillCover && !t.hasCover) {
+            val img = f.parentFile?.let { LocalAssets.coverFor(it) }
+            val cover = img?.let { runCatching { Images.toWalkmanCover(it.readBytes()) }.getOrNull() }
+            if (cover != null) edit = edit.copy(cover = CoverChange.Set(cover))
+        }
+        if (fillLyrics && !t.hasLyrics) {
+            val text = LocalAssets.lrcAnyCase(f)?.let { runCatching { it.readText().removePrefix("﻿") }.getOrNull() }
+                ?: LocalAssets.lyricsFor(f)
+            if (!text.isNullOrBlank()) {
+                if (settings.embedLyrics) edit = edit.copy(lyrics = Lrc.toPlain(text))
+                if (settings.writeLrc) lrc = Lrc.withHeader(text, t.title, t.artist, t.album)
+            }
+        }
+        if (edit == TagEdit() && lrc == null) return null
+        return saveTrack(t, edit, lrc)
+    }
+
+    fun startOnline(o: OnlineOffer) {
+        onlineOffer = null
+        runOnline(o.targets, o.fillTags, o.fillCover, o.fillLyrics, o.localDone)
+    }
+
+    /** Search the internet for empty tags/cover/lyrics. Only fills what's empty. */
+    private fun runOnline(todo: List<Track>, fillTags: Boolean, fillCover: Boolean, fillLyrics: Boolean, localDone: Int) {
+        if (batchJob?.isActive == true || todo.isEmpty()) return
+        val folders = todo.map { Library.folderOf(it.path) }.distinct()
+        batchJob = launchBatch {
+            var ok = 0; var notFound = 0; var failed = 0; var offline = 0; var broken = 0
+            var folderIdx = 0; var lastFolder: String? = null
+            var unsaved = 0
+            try {
+                todo.forEachIndexed { i, t ->
+                    val folder = Library.folderOf(t.path)
+                    if (folder != lastFolder) { folderIdx++; lastFolder = folder }
+                    batch = "Completing ${i + 1}/${todo.size} · folder $folderIdx/${folders.size}: ${t.displayTitle}"
+                    try {
+                        val r = withContext(Dispatchers.IO) { autoOne(t, fillTags, fillCover, fillLyrics) }
+                        r.track?.let { updateTracks(listOf(it), handled = setOf(it.path)) }
+                        if (r.track != null) ok++ else if (!r.netError) notFound++
+                        if (r.netError) offline++
+                        else {
+                            // Network trouble doesn't count as "searched" so it's tried again next time.
+                            cache = Library.markChecked(cache, listOf(r.track ?: t))
+                            checkedVersion++
+                            if (++unsaved >= 20) { saveCacheNow(); unsaved = 0 }
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: InvalidAudio) {
+                        // Corrupt file: searching again won't help, so record it as searched.
+                        broken++
+                        cache = Library.markChecked(cache, listOf(t)); checkedVersion++; unsaved++
+                    } catch (e: Throwable) { failed++ }
+                }
+            } finally {
+                // Also when cancelled: songs already searched stay recorded.
+                if (unsaved > 0) saveCacheNow()
+            }
+            batch = null
+            message = buildString {
+                if (localDone > 0) append("From folders: $localDone. ")
+                append("Internet: $ok completed, $notFound not found")
+                if (failed > 0) append(", $failed failed")
+                if (broken > 0) append(", $broken corrupt")
+                if (offline > 0) append(", $offline connection errors (retried next time)")
+            }
         }
     }
 
     fun cancelBatch() { batchJob?.cancel(); batch = null }
 
-    private fun autoOne(t: Track, fillTags: Boolean, fillCover: Boolean, fillLyrics: Boolean): Track? {
+    private class AutoResult(val track: Track?, val netError: Boolean)
+
+    private fun autoOne(t: Track, fillTags: Boolean, fillCover: Boolean, fillLyrics: Boolean): AutoResult {
+        var netError = false
+        fun <T> net(block: () -> T): T? = runCatching(block).onFailure { netError = true }.getOrNull()
         val g = NameGuess.fromFileName(t.fileName)
         var artist = t.artist.ifBlank { g.artist }
         var title = t.title.ifBlank { g.title }
         var album = t.album
         var edit = TagEdit()
         val needTags = fillTags && (t.title.isBlank() || t.artist.isBlank() || t.album.isBlank())
-        if (needTags || (fillCover && !t.hasCover)) {
-            val res = runCatching { ITunes.search("$artist $title".trim(), settings.country) }.getOrDefault(emptyList())
+        // Genre is filled even when title/artist/album are already there.
+        val needGenre = fillTags && t.genre.isBlank()
+        if (needTags || needGenre || (fillCover && !t.hasCover)) {
+            val res = net { ITunes.search("$artist $title".trim(), settings.country) }.orEmpty()
             val m = Match.bestMeta(t, artist, title, res)
             if (m != null) {
                 if (needTags) {
@@ -352,33 +711,247 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         albumArtist = t.albumArtist.ifBlank { m.albumArtist },
                         year = t.year.ifBlank { m.year },
                         trackNo = t.trackNo.ifBlank { m.trackNo },
-                        genre = t.genre.ifBlank { m.genre },
+                        genre = t.genre.ifBlank { Genres.tidy(m.genre) },
                     )
                     artist = edit.artist!!; title = edit.title!!; album = edit.album!!
+                } else if (fillTags) {
+                    // Main tags already there: only fill an empty genre (and year).
+                    if (t.genre.isBlank() && m.genre.isNotBlank()) edit = edit.copy(genre = Genres.tidy(m.genre))
+                    if (t.year.isBlank() && m.year.isNotBlank()) edit = edit.copy(year = m.year)
                 }
                 if (fillCover && !t.hasCover && m.coverUrl.isNotBlank()) {
-                    val bytes = runCatching { Http.get(m.coverUrl).takeIf { it.first == 200 }?.second }.getOrNull()
+                    val bytes = net { Http.get(m.coverUrl).takeIf { it.first == 200 }?.second }
                     val cover: Cover? = bytes?.let { Images.toWalkmanCover(it) }
                     if (cover != null) edit = edit.copy(cover = CoverChange.Set(cover))
                 }
             } else if (needTags && t.title.isBlank() && g.title.isNotBlank()) {
-                // Tidak ada di iTunes: pakai tebakan nama file supaya minimal judul/artis terisi.
+                // Not on iTunes: use the file-name guess so at least title/artist are filled.
                 edit = edit.copy(title = g.title, artist = t.artist.ifBlank { g.artist }.takeIf { it.isNotBlank() }, trackNo = g.trackNo.takeIf { it.isNotBlank() })
             }
         }
         var lrc: String? = null
         if (fillLyrics && !t.hasLyrics && artist.isNotBlank() && title.isNotBlank()) {
-            val ly = runCatching { LrcLib.find(artist, title, album, t.durationSec) }.getOrNull()
+            val ly = net { LrcLib.find(artist, title, album, t.durationSec) }
             if (ly != null && ly.best.isNotBlank()) {
                 if (settings.embedLyrics) edit = edit.copy(lyrics = Lrc.toPlain(ly.best))
                 if (settings.writeLrc) lrc = Lrc.withHeader(ly.best, title, artist, album)
             }
         }
-        if (edit == TagEdit() && lrc == null) return null
-        return saveTrack(t, edit, lrc)
+        if (edit == TagEdit() && lrc == null) return AutoResult(null, netError)
+        return AutoResult(saveTrack(t, edit, lrc), netError)
     }
 
-    // ---------------- Duplikat ----------------
+    // ---------------- Genres ----------------
+
+    /** Suggested genre clean-up for the whole library. */
+    fun genrePlan(groupSubgenres: Boolean): List<Genres.Change> =
+        Genres.plan(tracks.filter { it.readError == null }.map { it.genre }, groupSubgenres)
+
+    /** Write the new genre to every song whose genre is in [changes] (from → to). */
+    fun applyGenres(changes: Map<String, String>) {
+        if (batchJob?.isActive == true) { message = "Wait for the current task to finish"; return }
+        val targets = tracks.filter { it.readError == null && it.genre.trim() in changes }
+        if (targets.isEmpty()) return
+        screen = Screen.HOME
+        batchJob = launchBatch {
+            var ok = 0; val failed = mutableListOf<String>()
+            targets.forEachIndexed { i, t ->
+                batch = "Tidying genres ${i + 1}/${targets.size}: ${t.genre} → ${changes[t.genre.trim()]}"
+                try {
+                    val r = withContext(Dispatchers.IO) { saveTrack(t, TagEdit(genre = changes.getValue(t.genre.trim())), null) }
+                    updateTracks(listOf(r)); ok++
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) { failed += t.fileName }
+            }
+            batch = null
+            message = "Genre tidied in $ok songs" + if (failed.isNotEmpty()) "; ${failed.size} failed (e.g. ${failed.first()})" else ""
+        }
+    }
+
+    // ---------------- Corrupt files ----------------
+
+    fun brokenFolders(): List<BrokenFolder> {
+        val byFolder = tracks.groupBy { Library.folderOf(it.path) }
+        return byFolder.mapNotNull { (folder, ts) ->
+            val bad = ts.filter { it.readError != null }
+            if (bad.isEmpty()) null else BrokenFolder(folder, bad, ts.size)
+        }.sortedByDescending { it.brokenBytes }
+    }
+
+    /** Songs whose tags read fine but whose audio looks damaged. */
+    fun suspectTracks(): List<Track> = tracks.filter { it.readError == null && it.playIssue != null }
+
+    /**
+     * Permanently delete corrupt / unplayable files (with their .lrc/.txt).
+     * Each file is checked again first; files that turn out fine are kept.
+     */
+    fun deleteBadFiles(files: List<Track>) {
+        if (batchJob?.isActive == true) { message = "Wait for the current task to finish"; return }
+        batchJob = launchBatch {
+            val removed = mutableSetOf<String>(); val errors = mutableListOf<String>(); val fine = mutableListOf<Track>()
+            files.forEachIndexed { i, t ->
+                batch = "Deleting ${i + 1}/${files.size}: ${t.fileName}"
+                try {
+                    val now = withContext(Dispatchers.IO) { TagIO.read(File(t.path)) }
+                    if (now.readError == null && now.playIssue == null) { fine += now; return@forEachIndexed }
+                    withContext(Dispatchers.IO) {
+                        storage.delete(t.path)
+                        val base = t.path.substringBeforeLast('.')
+                        for (ext in listOf("lrc", "txt")) runCatching { storage.delete("$base.$ext") }
+                    }
+                    removed += t.path
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) { errors += "${t.fileName}: ${e.message}" }
+            }
+            updateTracks(fine, removed = removed)
+            val emptied = withContext(Dispatchers.IO) { removeEmptyFolders(removed.map { Library.folderOf(it) }.toSet()) }
+            batch = null
+            message = "${removed.size} file(s) deleted (${mb(files.filter { it.path in removed }.sumOf { it.size })})" +
+                (if (fine.isNotEmpty()) ", ${fine.size} turned out fine and were kept" else "") +
+                (if (emptied > 0) ", $emptied empty folder(s) removed" else "") +
+                if (errors.isNotEmpty()) "; failed: ${errors.first()}" else ""
+        }
+    }
+
+    /** Permanently delete whole folders that hold corrupt files, with everything in them. */
+    fun deleteFolders(folders: List<String>) {
+        if (batchJob?.isActive == true) { message = "Wait for the current task to finish"; return }
+        val root = rootPath ?: return
+        val targets = folders.filter { it != root && it.startsWith("$root/") }
+        if (targets.isEmpty()) { message = "The main music folder can't be deleted"; return }
+        batchJob = launchBatch {
+            var deleted = 0; var bytes = 0L; val kept = mutableListOf<String>(); val errors = mutableListOf<String>()
+            val sources = mutableSetOf<String>()
+            try {
+                targets.forEachIndexed { i, folder ->
+                    val name = folder.substringAfterLast('/')
+                    batch = "Deleting folder ${i + 1}/${targets.size}: $name"
+                    try {
+                        // Make sure the files counted as corrupt are still corrupt before deleting the folder.
+                        val stillBroken = withContext(Dispatchers.IO) {
+                            tracks.filter { it.readError != null && Library.folderOf(it.path) == folder }
+                                .count { TagIO.read(File(it.path)).readError != null }
+                        }
+                        if (stillBroken == 0) { kept += name; return@forEachIndexed }
+                        val size = withContext(Dispatchers.IO) { File(folder).walkTopDown().filter { it.isFile }.sumOf { it.length() } }
+                        withContext(Dispatchers.IO) { storage.deleteTree(folder) }
+                        updateTracks(emptyList(), removed = tracks.filter { it.path.startsWith("$folder/") }.map { it.path }.toSet())
+                        deleted++; bytes += size; sources += File(folder).parent!!
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Throwable) { errors += "$name: ${e.message}" }
+                }
+            } finally {
+                withContext(Dispatchers.IO) { removeEmptyFolders(sources) }
+                batch = null
+            }
+            message = "$deleted folder(s) deleted (${mb(bytes)})" +
+                (if (kept.isNotEmpty()) "; ${kept.size} kept because their files read fine now (tap ⟳)" else "") +
+                if (errors.isNotEmpty()) "; failed: ${errors.first()}" else ""
+        }
+    }
+
+    fun deleteFolder(folder: String) = deleteFolders(listOf(folder))
+
+    /** Removes [folders] (and parents up to the music folder) that no longer hold any file. Returns how many. */
+    private fun removeEmptyFolders(folders: Set<String>): Int {
+        val root = rootPath ?: return 0
+        var n = 0
+        for (start in folders) {
+            var dir: File? = File(start)
+            while (dir != null && !dir.exists() && dir.path.startsWith("$root/")) dir = dir.parentFile
+            while (dir != null && dir.path.startsWith("$root/") && dir.exists() && dir.walkTopDown().none { it.isFile }) {
+                if (runCatching { storage.deleteTree(dir!!.path) }.isFailure) break
+                n++; dir = dir.parentFile
+            }
+        }
+        return n
+    }
+
+    private fun mb(bytes: Long) = "%.0f MB".format(bytes / 1_048_576.0)
+
+    // ---------------- Organize folders ----------------
+
+    var organizePlan by mutableStateOf<Organizer.Plan?>(null)
+
+    /** Build the preview. Nothing on the card changes until [organize] is called. */
+    fun openOrganize() {
+        val root = rootPath ?: return
+        screen = Screen.ORGANIZE
+        organizePlan = null
+        val snapshot = tracks
+        viewModelScope.launch {
+            organizePlan = withContext(Dispatchers.IO) { Organizer.plan(File(root), snapshot) }
+        }
+    }
+
+    /** Move songs into Artist / Album folders, as shown in the preview. */
+    fun organize(groups: List<Organizer.Group>) {
+        if (batchJob?.isActive == true) { message = "Wait for the current task to finish"; return }
+        val root = rootPath ?: return
+        if (groups.isEmpty()) return
+        screen = Screen.HOME
+        organizePlan = null
+        batchJob = launchBatch {
+            var moved = 0; val failed = mutableListOf<String>(); val sources = mutableSetOf<String>()
+            try {
+                groups.forEachIndexed { gi, g ->
+                    batch = "Organizing ${gi + 1}/${groups.size}: ${g.target.removePrefix("$root/")}"
+                    val map = LinkedHashMap<String, String>()
+                    try {
+                        withContext(Dispatchers.IO) { moveGroup(g, map, failed) }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Throwable) { failed += "${g.source.substringAfterLast('/')}: ${e.message}" }
+                    if (map.isNotEmpty()) { remapPaths(map); moved += map.size; sources += g.source }
+                }
+            } finally {
+                withContext(Dispatchers.IO) { removeEmptyFolders(sources) }
+                batch = null
+            }
+            message = "$moved song(s) moved into Artist / Album folders" +
+                if (failed.isNotEmpty()) "; ${failed.size} not moved (e.g. ${failed.first()})" else ""
+            rescan()
+        }
+    }
+
+    private fun moveGroup(g: Organizer.Group, map: MutableMap<String, String>, failed: MutableList<String>) {
+        if (g.wholeFolder && !File(g.target).exists()) {
+            storage.move(g.source, g.target)
+            g.tracks.forEach { map[it.path] = g.target + it.path.removePrefix(g.source) }
+            storage.removeTreeFromMediaStore(g.source)
+            storage.mediaScan(File(g.target).walkTopDown().filter { it.isFile }.map { it.path }.toList())
+            return
+        }
+        // File by file (the target folder exists already, or the folder holds more than this album).
+        fun dest(p: String) = if (g.wholeFolder) g.target + p.removePrefix(g.source) else "${g.target}/${p.substringAfterLast('/')}"
+        val movedExtras = mutableListOf<Pair<String, String>>()
+        for (t in g.tracks) {
+            try { storage.move(t.path, dest(t.path)); map[t.path] = dest(t.path) }
+            catch (e: Throwable) { failed += "${t.fileName}: ${e.message}" }
+        }
+        for (p in g.extras) runCatching { storage.move(p, dest(p)); movedExtras += p to dest(p) }
+        storage.forgetInMediaStore(map.keys.toList() + movedExtras.map { it.first })
+        storage.mediaScan(map.values.toList() + movedExtras.map { it.second })
+    }
+
+    /** Point the library at the songs' new paths (the scan that follows picks up any other change). */
+    private fun remapPaths(map: Map<String, String>) {
+        tracks = tracks.map { t -> map[t.path]?.let { n -> t.copy(path = n, hasLrc = Lrc.sidecarFor(File(n)).exists()) } ?: t }
+        fresh = fresh.map { map[it] ?: it }.toSet()
+        cache = cache.copy(
+            tracks = tracks, fresh = fresh,
+            seen = cache.seen.map { map[it] ?: it }.toSet(),
+            checked = cache.checked.mapKeys { (k, _) -> map[k] ?: k },
+        )
+        checkedVersion++
+        saveCacheNow()
+        refreshPlayer()
+    }
+
+    // ---------------- Duplicates ----------------
 
     fun openDuplicates() {
         duplicates = Duplicates.find(tracks)
@@ -393,7 +966,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun deleteSelectedDuplicates() {
         val targets = dupSelected.toList()
         if (targets.isEmpty()) return
-        batch = "Menghapus ${targets.size} file…"
+        batch = "Deleting ${targets.size} file(s)…"
         viewModelScope.launch {
             val removed = mutableSetOf<String>()
             val errors = mutableListOf<String>()
@@ -401,7 +974,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 for (g in duplicates) for (t in g.remove) {
                     if (t.path !in dupSelected) continue
                     try {
-                        // Pindahkan .lrc ke lagu yang disimpan bila lagu itu belum punya lirik.
+                        // Move the .lrc to the kept song when that one has no lyrics.
                         val lrc = File(Lrc.sidecarPath(t.path))
                         val keepLrc = Lrc.sidecarPath(g.keep.path)
                         if (lrc.exists() && !File(keepLrc).exists() && lrc.path != keepLrc) {
@@ -419,7 +992,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             duplicates = Duplicates.find(tracks)
             dupSelected = duplicates.flatMap { g -> g.remove.map { it.path } }.toSet()
             batch = null
-            message = "${removed.size} file dihapus" + if (errors.isNotEmpty()) "; gagal: ${errors.first()}" else ""
+            message = "${removed.size} file(s) deleted" + if (errors.isNotEmpty()) "; failed: ${errors.first()}" else ""
         }
     }
 }

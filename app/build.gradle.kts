@@ -12,8 +12,8 @@ android {
         applicationId = "walktag.app"
         minSdk = 26          // NW-A105 = Android 9 (API 28)
         targetSdk = 28       // akses file langsung + izin penyimpanan klasik di Android 9
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 6
+        versionName = "0.4.0"
     }
 
     signingConfigs {
