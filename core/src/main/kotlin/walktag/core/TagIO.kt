@@ -95,7 +95,12 @@ object TagIO {
                 lossless = base.lossless || runCatching { h.isLossless }.getOrDefault(false) ||
                     runCatching { h.encodingType + " " + h.format }.getOrDefault("").contains("alac", ignoreCase = true),
                 format = runCatching { h.format }.getOrNull()?.takeIf { it.isNotBlank() } ?: base.format,
-            ).let { it.copy(playIssue = Playability.check(f, it), probed = true) }
+            ).let { t ->
+                // jaudiotagger can't work out the length of some AIFF/AIFC files; read it from the header.
+                if (t.durationSec < 1.0 && Playability.isAiff(t)) {
+                    Aiff.read(f)?.let { a -> t.copy(durationSec = a.durationSec, sampleRate = if (t.sampleRate > 0) t.sampleRate else a.rate.toInt(), bitDepth = if (t.bitDepth > 0) t.bitDepth else a.bits) } ?: t
+                } else t
+            }.let { it.copy(playIssue = Playability.check(f, it), probe = Playability.VERSION) }
         } catch (e: Throwable) {
             base.copy(readError = e.message ?: e.javaClass.simpleName)
         }

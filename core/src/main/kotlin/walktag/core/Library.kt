@@ -53,6 +53,9 @@ object Library {
 
     fun folderOf(path: String): String = path.substringBeforeLast('/', "")
 
+    /** Library order: artist, album, track number, file name. */
+    val ORDER: Comparator<Track> = compareBy({ it.artist.lowercase() }, { it.album.lowercase() }, { it.trackNo.toIntOrNull() ?: 0 }, { it.fileName.lowercase() })
+
     /** Sudah pernah dicari online dan file-nya belum berubah sejak itu. */
     fun isChecked(c: LibraryCache, t: Track): Boolean = c.checked[t.path] == t.lastModified
 
@@ -80,8 +83,12 @@ object Library {
             val t = if (c != null && c.size == f.length() && c.lastModified == f.lastModified()) {
                 // .lrc can be added/removed without touching the song file.
                 val u = c.copy(hasLrc = Lrc.sidecarFor(f).exists())
-                // Cached before playability checks existed: check once.
-                if (u.probed || u.readError != null) u else u.copy(playIssue = Playability.check(f, u), probed = true)
+                // Checked by older playability checks (or none): check again. AIFF is re-read for its length.
+                when {
+                    u.probe >= Playability.VERSION || u.readError != null -> u
+                    Playability.isAiff(u) -> TagIO.read(f)
+                    else -> u.copy(playIssue = Playability.check(f, u), probe = Playability.VERSION)
+                }
             } else TagIO.read(f)
             out += t
             progress(i + 1, files.size)
@@ -93,7 +100,7 @@ object Library {
         val newPaths = if (seenHere) paths - old.seen else emptySet()
         // Lagu yang dulu ada di folder ini tapi sudah hilang dilupakan; folder lain dibiarkan.
         val seen = old.seen.filterTo(HashSet()) { !it.startsWith(rootPrefix) } + paths
-        val sorted = out.sortedWith(compareBy({ it.artist.lowercase() }, { it.album.lowercase() }, { it.trackNo.toIntOrNull() ?: 0 }, { it.fileName.lowercase() }))
+        val sorted = out.sortedWith(ORDER)
         val fresh = (if (sameRoot) old.fresh.intersect(paths) else emptySet()) + newPaths
         val checked = old.checked.filterKeys { !it.startsWith(rootPrefix) || it in paths }
         val others = (old.others + if (sameRoot) emptyList() else old.tracks)

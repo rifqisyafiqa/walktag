@@ -336,6 +336,62 @@ class CoreTest {
         assertTrue(again.skipped.single().reason.startsWith("A file with this name"))
     }
 
+    @Test fun importPlanAndZip() {
+        val base = File(dir, "imp").apply { deleteRecursively(); mkdirs() }
+        val music = File(base, "Music").apply { mkdirs() }
+        val dl = File(base, "Download").apply { mkdirs() }
+        val m = music.absolutePath.replace('\\', '/')
+        val old = System.currentTimeMillis() - 120_000
+        fun file(parent: File, rel: String) = File(parent, rel).apply { parentFile.mkdirs(); writeBytes(ByteArray(10)); setLastModified(old) }
+
+        // A Bandcamp-style zip with a "../" entry that must not escape, plus a cover.
+        val zip = File(dl, "Artist - Album.zip")
+        java.util.zip.ZipOutputStream(zip.outputStream()).use { z ->
+            for (n in listOf("Artist - Album - 01 One.flac", "Artist - Album - 02 Two.flac", "cover.jpg", "../evil.flac", "readme.html")) {
+                z.putNextEntry(java.util.zip.ZipEntry(n)); z.write(ByteArray(10)); z.closeEntry()
+            }
+        }
+        zip.setLastModified(old)
+        file(dl, "Single.mp3")
+        file(dl, "Chat Video/clip.mp4") // a video, not a song
+        file(dl, "Album/01.flac"); file(dl, "Album/folder.jpg"); file(dl, "Album/01.lrc")
+        file(dl, "still.flac").setLastModified(System.currentTimeMillis())
+        file(dl, "half.mp3.crdownload")
+        file(music, "Old/x.mp3")
+
+        val found = Imports.find(dl, m)
+        assertEquals(listOf("01.flac", "Single.mp3"), found.audio.map { it.name }.sorted())
+        assertEquals(listOf("Artist - Album.zip"), found.zips.map { it.name })
+        assertEquals(setOf("still.flac", "half.mp3.crdownload"), found.downloading.map { it.name }.toSet())
+        assertEquals(3, found.count, "1 zip + 2 songs")
+
+        val staging = File(base, "staging/Artist - Album")
+        assertEquals(3, Imports.extract(zip, staging), "two songs + the ../evil.flac entry kept inside")
+        assertTrue(File(staging, "evil.flac").exists() && !File(base, "staging/evil.flac").exists())
+        assertTrue(File(staging, "cover.jpg").exists())
+        assertFalse(File(staging, "readme.html").exists())
+
+        fun t(f: File, title: String, artist: String, album: String, issue: String? = null) =
+            Track(f.absolutePath.replace('\\', '/'), 10, old, title = title, artist = artist, album = album, playIssue = issue)
+        val one = t(File(staging, "Artist - Album - 01 One.flac"), "One", "Artist", "Album")
+        val two = t(File(staging, "Artist - Album - 02 Two.flac"), "Two", "Artist", "Album", issue = "cut short")
+        val single = t(File(dl, "Single.mp3"), "Single", "Someone", "Single")
+        val inLib = t(File(dl, "Album/01.flac"), "Dup", "Old", "Old")
+        File(music, "Old/Old").mkdirs(); File(music, "Old/Old/01.flac").writeBytes(ByteArray(3))
+        val untagged = t(File(dl, "noalbum.mp3"), "X", "Y", "")
+
+        val plan = Organizer.planImport(music, listOf(one, two, single, inLib, untagged))
+        val byPath = plan.groups.flatMap { g -> g.tracks.map { it.path to g } }.toMap()
+        assertEquals("$m/Artist/Album", byPath.getValue(one.path).target)
+        assertTrue(byPath.getValue(one.path).extras.any { it.endsWith("cover.jpg") })
+        assertEquals("$m/Someone/Single", byPath.getValue(single.path).target)
+        assertEquals(setOf(one.path, single.path), byPath.keys)
+        val reasons = plan.skipped.associate { it.track.path to it.reason }
+        assertTrue(reasons.getValue(two.path).startsWith("May not play"))
+        assertEquals("Already in your library", reasons.getValue(inLib.path))
+        assertEquals("No album tag", reasons.getValue(untagged.path))
+    }
+
     @Test fun playability() {
         val f = File(dir, "play/zero.flac").apply { parentFile.mkdirs(); writeBytes(ByteArray(2_000_000)) }
         val base = Track(f.path, f.length(), 0, durationSec = 200.0, sampleRate = 44100, bitDepth = 16, lossless = true)
@@ -345,6 +401,47 @@ class CoreTest {
         assertEquals("Audio data is empty (all zeros)", Playability.check(f, big))
         val noisy = File(dir, "play/ok.flac").apply { writeBytes(ByteArray(2_000_000) { (it * 31 + 7).toByte() }) }
         assertEquals(null, Playability.check(noisy, big.copy(path = noisy.path)))
+    }
+
+    @Test fun aiffHeader() {
+        fun aiff(name: String, aifc: Boolean, comp: String, frames: Int, rateExt: ByteArray, dataBytes: Int): File {
+            val out = java.io.ByteArrayOutputStream(); val d = java.io.DataOutputStream(out)
+            val comm = java.io.ByteArrayOutputStream().also { c ->
+                val cd = java.io.DataOutputStream(c)
+                cd.writeShort(1); cd.writeInt(frames); cd.writeShort(16); cd.write(rateExt)
+                if (aifc) { cd.writeBytes(comp); cd.writeByte(0); cd.writeByte(0) }
+            }.toByteArray()
+            d.writeBytes("FORM"); d.writeInt(4 + 8 + comm.size + 8 + dataBytes); d.writeBytes(if (aifc) "AIFC" else "AIFF")
+            d.writeBytes("COMM"); d.writeInt(comm.size); d.write(comm)
+            d.writeBytes("SSND"); d.writeInt(dataBytes); d.write(ByteArray(dataBytes) { (it % 251 + 1).toByte() })
+            return File(dir, "aiff/$name").apply { parentFile.mkdirs(); writeBytes(out.toByteArray()) }
+        }
+        val r22050 = byteArrayOf(0x40, 0x0D, 0xAC.toByte(), 0x44, 0, 0, 0, 0, 0, 0)
+        val r44100 = byteArrayOf(0x40, 0x0E, 0xAC.toByte(), 0x44, 0, 0, 0, 0, 0, 0)
+        // Enhanced-CD style clip: IMA4-compressed AIFC, 1764 packets of 64 samples at 22.05 kHz ≈ 5.1 s.
+        val ima = Aiff.read(aiff("BAST1.AIF", true, "ima4", 1764, r22050, 34 * 1764))!!
+        assertEquals(22050.0, ima.rate)
+        assertEquals(5.12, ima.durationSec, 0.01)
+        val imaFile = File(dir, "aiff/BAST1.AIF")
+        val t = Track(imaFile.path, imaFile.length(), 0, durationSec = 0.0, sampleRate = 22050, bitDepth = 16, lossless = true)
+        assertTrue(Playability.check(imaFile, t)!!.startsWith("Compressed AIFF (ima4)"))
+        // Plain AIFF: 10 s of 16-bit mono at 44.1 kHz is fine once its length is known.
+        val pcm = aiff("METH1.AIF", false, "", 441_000, r44100, 882_000)
+        assertEquals(10.0, Aiff.read(pcm)!!.durationSec, 0.01)
+        assertEquals(null, Playability.check(pcm, Track(pcm.path, pcm.length(), 0, durationSec = 10.0, sampleRate = 44100, bitDepth = 16, lossless = true)))
+        // Not AIFF at all.
+        assertEquals(null, Aiff.read(File(dir, "aiff/not.aif").apply { writeText("fLaC and other things") }))
+    }
+
+    /** Real files from a device, when WALKTAG_SAMPLES points at a folder holding them (skipped otherwise). */
+    @Test fun realSamples() {
+        val d = System.getenv("WALKTAG_SAMPLES")?.let(::File)
+        assumeTrue("no samples", d != null && d.isDirectory)
+        TagIO.configure(android = false)
+        d!!.listFiles().orEmpty().filter { AudioExt.isAudio(it.name) }.sortedBy { it.name }.forEach { f ->
+            val t = TagIO.read(f)
+            println("SAMPLE ${f.name}: ${"%.1f".format(t.durationSec)} s, ${t.qualityLabel}, error=${t.readError}, issue=${t.playIssue}")
+        }
     }
 
     @Test fun parseItunes() {

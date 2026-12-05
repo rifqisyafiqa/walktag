@@ -23,8 +23,10 @@ import walktag.core.CoverChange
 import walktag.core.DuplicateGroup
 import walktag.core.Duplicates
 import walktag.core.Genres
+import walktag.core.AudioExt
 import walktag.core.Http
 import walktag.core.ITunes
+import walktag.core.Imports
 import walktag.core.Library
 import walktag.core.LibraryCache
 import walktag.core.LocalAssets
@@ -41,7 +43,7 @@ import walktag.core.TagIO
 import walktag.core.Track
 import java.io.File
 
-enum class Screen { HOME, EDITOR, DUPLICATES, GENRES, BROKEN, ORGANIZE }
+enum class Screen { HOME, EDITOR, DUPLICATES, GENRES, BROKEN, ORGANIZE, IMPORT }
 
 /** A folder that holds corrupt files (files that can't be opened as audio). */
 class BrokenFolder(val folder: String, val broken: List<Track>, val audioCount: Int) {
@@ -87,6 +89,14 @@ class Settings(private val ctx: Context) {
     var lastScan: Long
         get() = p.getLong("lastScan", 0)
         set(v) = p.edit().putLong("lastScan", v).apply()
+    /** Folders checked for downloaded (DRM-free) music to import, one per line; null = the defaults. */
+    var importDirs: String?
+        get() = p.getString("importDirs", null)
+        set(v) = p.edit().putString("importDirs", v).apply()
+    /** Delete the downloaded copy once it's safely in the music folder. */
+    var importDelete: Boolean
+        get() = p.getBoolean("importDelete", true)
+        set(v) = p.edit().putBoolean("importDelete", v).apply()
     var player: Player
         get() = p.getString("player", null)?.let { runCatching { Player.valueOf(it) }.getOrNull() }
             ?: if (Storage(ctx).isInstalled(Storage.SONY_PLAYER)) Player.SONY else Player.OTHER
@@ -145,13 +155,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     var checkedVersion by mutableStateOf(0)
     private var batchJob: Job? = null
     private var cache = LibraryCache()
+    /** Done once library.json is read: a scan must start from it, or every song looks already seen. */
+    private val cacheLoaded = kotlinx.coroutines.CompletableDeferred<Unit>()
 
     init {
         TagIO.configure(android = true)
         Http.userAgent = "WalkTag/0.4 (Android)"
         viewModelScope.launch(Dispatchers.IO) {
-            cache = Library.loadCache(cacheFile)
-            if (cache.root == rootPath) withContext(Dispatchers.Main) { tracks = cache.tracks; fresh = cache.fresh }
+            try {
+                cache = Library.loadCache(cacheFile)
+                if (cache.root == rootPath) withContext(Dispatchers.Main) { tracks = cache.tracks; fresh = cache.fresh }
+            } finally { cacheLoaded.complete(Unit) }
         }
     }
 
@@ -217,6 +231,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         scanning = true
         scanJob = viewModelScope.launch {
             try {
+                cacheLoaded.await()
                 val res = withContext(Dispatchers.IO) {
                     val recovered = recoverPending()
                     if (recovered > 0) withContext(Dispatchers.Main) { message = "$recovered file(s) restored from an interrupted save" }
@@ -782,6 +797,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** Songs whose tags read fine but whose audio looks damaged. */
     fun suspectTracks(): List<Track> = tracks.filter { it.readError == null && it.playIssue != null }
 
+    /** Folders holding songs that may not play (cut short, empty data…), most damaged first. */
+    fun suspectFolders(): List<BrokenFolder> {
+        val byFolder = tracks.groupBy { Library.folderOf(it.path) }
+        return byFolder.mapNotNull { (folder, ts) ->
+            val bad = ts.filter { it.readError == null && it.playIssue != null }
+            if (bad.isEmpty()) null else BrokenFolder(folder, bad, ts.size)
+        }.sortedWith(compareByDescending<BrokenFolder> { it.suggestFolder }.thenBy { it.folder.lowercase() })
+    }
+
     /**
      * Permanently delete corrupt / unplayable files (with their .lrc/.txt).
      * Each file is checked again first; files that turn out fine are kept.
@@ -815,7 +839,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** Permanently delete whole folders that hold corrupt files, with everything in them. */
+    /** Permanently delete whole folders that hold corrupt or unplayable files, with everything in them. */
     fun deleteFolders(folders: List<String>) {
         if (batchJob?.isActive == true) { message = "Wait for the current task to finish"; return }
         val root = rootPath ?: return
@@ -829,10 +853,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     val name = folder.substringAfterLast('/')
                     batch = "Deleting folder ${i + 1}/${targets.size}: $name"
                     try {
-                        // Make sure the files counted as corrupt are still corrupt before deleting the folder.
+                        // Make sure the files counted as damaged are still damaged before deleting the folder.
                         val stillBroken = withContext(Dispatchers.IO) {
-                            tracks.filter { it.readError != null && Library.folderOf(it.path) == folder }
-                                .count { TagIO.read(File(it.path)).readError != null }
+                            tracks.filter { (it.readError != null || it.playIssue != null) && Library.folderOf(it.path) == folder }
+                                .count { TagIO.read(File(it.path)).let { r -> r.readError != null || r.playIssue != null } }
                         }
                         if (stillBroken == 0) { kept += name; return@forEachIndexed }
                         val size = withContext(Dispatchers.IO) { File(folder).walkTopDown().filter { it.isFile }.sumOf { it.length() } }
@@ -947,6 +971,249 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             checked = cache.checked.mapKeys { (k, _) -> map[k] ?: k },
         )
         checkedVersion++
+        saveCacheNow()
+        refreshPlayer()
+    }
+
+    // ---------------- Import downloads ----------------
+
+    /** Preview of an import: the plan, tags looked up online, and where zip contents were unpacked. */
+    class ImportPrep(
+        val plan: Organizer.Plan,
+        /** Tags found online for songs that had none (written to the copy in the music folder). */
+        val edits: Map<String, TagEdit>,
+        /** Zip file → folder it was unpacked into. */
+        val zips: Map<String, String>,
+        val importDirs: List<String>,
+        val downloading: Int,
+        val notes: List<String>,
+        /** Downloaded songs WalkTag may not delete afterwards (Download on the microSD). */
+        val cantDelete: Int = 0,
+    ) {
+        /** Readable name for a source folder: the zip it came from, or its place in the download folder. */
+        fun label(source: String): String {
+            zips.entries.firstOrNull { source == it.value || source.startsWith(it.value + "/") }?.let { (zip, dir) ->
+                return "📦 " + zip.substringAfterLast('/') + source.removePrefix(dir)
+            }
+            return prettyPath(source)
+        }
+    }
+
+    var importPrep by mutableStateOf<ImportPrep?>(null)
+    var importStatus by mutableStateOf<String?>(null)
+    /** Downloads waiting in the import folder (songs + zip files), for the banner on the home screen. */
+    var importWaiting by mutableStateOf(0)
+    private val stagingDir = File(app.filesDir, "import")
+
+    /** Count what's waiting in the download folder (cheap: lists files, reads no tags). */
+    fun checkImports() {
+        val root = rootPath ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            val n = runCatching { findImports(root).count }.getOrDefault(0)
+            withContext(Dispatchers.Main) { importWaiting = n }
+        }
+    }
+
+    /** Default: Download on the phone's storage and, when the music is on the microSD, Download on the card too. */
+    fun defaultImportDirs(): List<String> {
+        val out = mutableListOf("/storage/emulated/0/Download")
+        val root = rootPath
+        if (root != null && root.startsWith("/storage/") && !root.startsWith("/storage/emulated/")) {
+            out += root.split('/').take(3).joinToString("/") + "/Download"
+        }
+        return out
+    }
+
+    fun importDirs(): List<String> =
+        settings.importDirs?.lines()?.map { it.trim().trimEnd('/') }?.filter { it.isNotEmpty() }?.distinct()?.takeIf { it.isNotEmpty() }
+            ?: defaultImportDirs()
+
+    /** Why [d] can't be watched, or null when it's fine. */
+    fun importDirProblem(d: String): String? {
+        val root = rootPath
+        return when {
+            !File(d).isDirectory -> "not found"
+            root != null && (d == root || d.startsWith("$root/") || root.startsWith("$d/")) -> "can't be the music folder (or inside / around it)"
+            else -> null
+        }
+    }
+
+    private fun usableImportDirs() = importDirs().filter { importDirProblem(it) == null }
+
+    private fun findImports(root: String): Imports.Found {
+        val all = usableImportDirs().map { Imports.find(File(it), root) }
+        return Imports.Found(all.flatMap { it.audio }.distinct(), all.flatMap { it.zips }.distinct(), all.flatMap { it.downloading }.distinct())
+    }
+
+    /** Build the import preview. Nothing is copied until [runImport]. */
+    fun openImport() {
+        val root = rootPath ?: run { message = "Pick your music folder first"; return }
+        if (usableImportDirs().isEmpty()) { message = "None of the download folders exist: ${importDirs().joinToString { prettyPath(it) }} (change them in Settings)"; return }
+        screen = Screen.IMPORT
+        importPrep = null
+        importStatus = "Looking in ${usableImportDirs().joinToString { prettyPath(it) }}…"
+        viewModelScope.launch {
+            try {
+                importPrep = withContext(Dispatchers.IO) { prepareImport(root) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                message = "Couldn't prepare the import: ${e.message}"; screen = Screen.HOME
+            } finally { importStatus = null }
+        }
+    }
+
+    fun closeImport() {
+        screen = Screen.HOME
+        importPrep = null
+        if (batchJob?.isActive != true) viewModelScope.launch(Dispatchers.IO) { stagingDir.deleteRecursively() }
+    }
+
+    private fun prepareImport(root: String): ImportPrep {
+        val found = findImports(root)
+        stagingDir.deleteRecursively(); stagingDir.mkdirs()
+        val zips = LinkedHashMap<String, String>()
+        val notes = mutableListOf<String>()
+        found.zips.forEachIndexed { i, z ->
+            importStatus = "Unpacking ${i + 1}/${found.zips.size}: ${z.name}"
+            val need = Imports.extractedSize(z)
+            if (need > stagingDir.usableSpace - 300_000_000L) { notes += "${z.name}: not enough internal space to unpack (${mb(need)})"; return@forEachIndexed }
+            val name = Organizer.clean(z.nameWithoutExtension).ifEmpty { "zip" }
+            val dest = File(stagingDir, if (File(stagingDir, name).exists()) "$name ($i)" else name)
+            runCatching { Imports.extract(z, dest) }
+                .onSuccess { zips[z.path] = dest.path }
+                .onFailure { notes += "${z.name}: couldn't unpack (${it.message})" }
+        }
+        val files = found.audio + zips.values.flatMap { d -> File(d).walkTopDown().filter { it.isFile && AudioExt.isAudio(it.name) }.sortedBy { it.path }.toList() }
+        val read = files.mapIndexed { i, f ->
+            importStatus = "Reading tags ${i + 1}/${files.size}"
+            TagIO.read(f)
+        }
+        // Songs without enough tags to place them: look them up online (written only when imported).
+        val edits = HashMap<String, TagEdit>()
+        val need = read.filter { it.readError == null && it.playIssue == null && (it.album.isBlank() || it.title.isBlank() || it.artist.isBlank() && it.albumArtist.isBlank()) }
+        need.forEachIndexed { i, t ->
+            importStatus = "Looking up tags ${i + 1}/${need.size}: ${t.fileName}"
+            suggestTags(t)?.let { edits[t.path] = it }
+        }
+        val effective = read.map { t ->
+            edits[t.path]?.let { e -> t.copy(title = e.title ?: t.title, artist = e.artist ?: t.artist, album = e.album ?: t.album, albumArtist = e.albumArtist ?: t.albumArtist) } ?: t
+        }
+        importStatus = "Planning…"
+        return ImportPrep(Organizer.planImport(File(root), effective), edits, zips, usableImportDirs(), found.downloading.size, notes,
+            cantDelete = found.audio.count { it.parentFile?.canWrite() != true } + found.zips.count { it.parentFile?.canWrite() != true })
+    }
+
+    /** Fill empty tags from iTunes (or the file name); null when nothing was found. */
+    private fun suggestTags(t: Track): TagEdit? {
+        val g = NameGuess.fromFileName(t.fileName)
+        val artist = t.artist.ifBlank { g.artist }
+        val title = t.title.ifBlank { g.title }
+        val res = runCatching { ITunes.search("$artist $title".trim(), settings.country) }.getOrNull().orEmpty()
+        val m = Match.bestMeta(t, artist, title, res)
+            ?: return if (t.title.isBlank() && g.title.isNotBlank()) TagEdit(title = g.title, artist = t.artist.ifBlank { g.artist }.takeIf { it.isNotBlank() }) else null
+        fun keep(v: String) = v.takeIf { it.isNotBlank() }
+        return TagEdit(
+            title = t.title.ifBlank { m.title }, artist = t.artist.ifBlank { m.artist },
+            album = t.album.ifBlank { m.album }, albumArtist = keep(t.albumArtist.ifBlank { m.albumArtist }),
+            year = keep(t.year.ifBlank { m.year }), trackNo = keep(t.trackNo.ifBlank { m.trackNo }),
+            genre = keep(t.genre.ifBlank { Genres.tidy(m.genre) }),
+        )
+    }
+
+    /** Copy the chosen songs into Artist/Album folders, then complete covers/lyrics and tell the music player. */
+    fun runImport(prep: ImportPrep, groups: List<Organizer.Group>, deleteOriginals: Boolean) {
+        if (batchJob?.isActive == true) { message = "Wait for the current task to finish"; return }
+        val total = groups.sumOf { it.tracks.size }
+        if (total == 0) return
+        val bytes = groups.sumOf { g -> g.bytes + g.extras.sumOf { File(it).length() } }
+        val free = storage.freeBytes()
+        if (bytes > free - 50_000_000L) { message = "Not enough space on the card: needs ${mb(bytes)}, ${mb(free)} free"; return }
+        settings.importDelete = deleteOriginals
+        screen = Screen.HOME
+        importPrep = null
+        val staging = stagingDir.path
+        batchJob = launchBatch {
+            val imported = mutableListOf<Track>(); val importedFrom = mutableSetOf<String>(); val failed = mutableListOf<String>()
+            var n = 0; var zipsRemoved = 0; var undeleted = 0
+            try {
+                for (g in groups) {
+                    for (t in g.tracks) {
+                        n++
+                        batch = "Importing $n/$total: ${t.fileName}"
+                        val dest = "${g.target}/${t.fileName}"
+                        try {
+                            val nt = withContext(Dispatchers.IO) {
+                                storage.copyIn(File(t.path), dest)
+                                var r = TagIO.read(File(dest))
+                                prep.edits[t.path]?.let { e -> r = saveTrack(r, e, null) }
+                                storage.mediaScan(listOf(dest))
+                                if (deleteOriginals && !t.path.startsWith("$staging/") && !storage.deleteLocal(t.path)) undeleted++
+                                r
+                            }
+                            imported += nt; importedFrom += t.path
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Throwable) { failed += "${t.fileName}: ${e.message}" }
+                    }
+                    withContext(Dispatchers.IO) {
+                        for (x in g.extras) {
+                            val dest = "${g.target}/${x.substringAfterLast('/')}"
+                            if (runCatching { storage.copyIn(File(x), dest) }.isSuccess) storage.mediaScan(listOf(dest))
+                        }
+                    }
+                }
+            } finally {
+                withContext(kotlinx.coroutines.NonCancellable) {
+                    if (imported.isNotEmpty()) addTracks(imported)
+                    zipsRemoved = withContext(Dispatchers.IO) { finishImport(prep, groups, importedFrom, deleteOriginals) }
+                    batch = null
+                }
+            }
+            message = "${imported.size} song(s) imported into Artist / Album folders" +
+                (if (zipsRemoved > 0) ", $zipsRemoved zip file(s) removed from Download" else "") +
+                (if (undeleted > 0) ". $undeleted downloaded copies couldn't be deleted (Android lets WalkTag change only the music folder on the microSD): delete them with a file manager" else "") +
+                if (failed.isNotEmpty()) "; ${failed.size} failed (e.g. ${failed.first()})" else ""
+            checkImports()
+            if (imported.isNotEmpty()) {
+                // Covers/lyrics next: from the album folder first, then the usual offer to search online.
+                val me = coroutineContext[Job]
+                viewModelScope.launch { me?.join(); autoComplete(imported, fillTags = true, fillCover = true, fillLyrics = true) }
+            }
+        }
+    }
+
+    /** Remove what was imported from the download folder (when asked) and the unpacked zips. Returns zips removed. */
+    private fun finishImport(prep: ImportPrep, groups: List<Organizer.Group>, importedFrom: Set<String>, deleteOriginals: Boolean): Int {
+        var zipsRemoved = 0
+        if (deleteOriginals) {
+            // A zip goes once every song in it was imported.
+            for ((zip, dir) in prep.zips) {
+                val songs = File(dir).walkTopDown().filter { it.isFile && AudioExt.isAudio(it.name) }.map { it.path }.toList()
+                if (songs.isNotEmpty() && songs.all { it in importedFrom } && storage.deleteLocal(zip)) zipsRemoved++
+            }
+            // Lyrics/covers left in a download folder that no longer holds any song.
+            val dirs = prep.importDirs.map { File(it).path + "/" }
+            for (src in groups.map { it.source }.distinct().filter { !it.startsWith(stagingDir.path + "/") }) {
+                val dir = File(src)
+                if (dir.listFiles().orEmpty().none { it.isFile && AudioExt.isAudio(it.name) }) {
+                    groups.filter { it.source == src }.flatMap { it.extras }.forEach { storage.deleteLocal(it) }
+                }
+                var d: File? = dir
+                while (d != null && dirs.any { p -> d!!.path.startsWith(p) } && d.isDirectory && d.listFiles().isNullOrEmpty()) {
+                    d.delete(); d = d.parentFile
+                }
+            }
+        }
+        stagingDir.deleteRecursively()
+        return zipsRemoved
+    }
+
+    private fun addTracks(new: List<Track>) {
+        val paths = new.map { it.path }.toSet()
+        tracks = (tracks.filter { it.path !in paths } + new).sortedWith(Library.ORDER)
+        fresh = fresh + paths
+        cache = cache.copy(tracks = tracks, fresh = fresh, seen = cache.seen + paths)
         saveCacheNow()
         refreshPlayer()
     }

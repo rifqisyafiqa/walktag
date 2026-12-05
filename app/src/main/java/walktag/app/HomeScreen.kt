@@ -26,6 +26,7 @@ import androidx.compose.material.icons.filled.AccountTree
 import androidx.compose.material.icons.filled.AutoFixHigh
 import androidx.compose.material.icons.filled.Category
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.MusicNote
@@ -90,6 +91,10 @@ fun HomeScreen(vm: AppViewModel, onPickFolder: () -> Unit) {
                     Box {
                         IconButton(onClick = { menu = true }) { Icon(Icons.Default.MoreVert, "More") }
                         DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                            DropdownMenuItem(
+                                text = { Text("Import downloads") }, leadingIcon = { Icon(Icons.Default.Download, null) },
+                                onClick = { menu = false; vm.openImport() },
+                            )
                             DropdownMenuItem(
                                 text = { Text("Organize folders") }, leadingIcon = { Icon(Icons.Default.AccountTree, null) },
                                 enabled = vm.tracks.isNotEmpty(), onClick = { menu = false; vm.openOrganize() },
@@ -157,6 +162,21 @@ fun HomeScreen(vm: AppViewModel, onPickFolder: () -> Unit) {
                         style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f),
                     )
                     Text("Review", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.labelMedium)
+                }
+            }
+            if (vm.importWaiting > 0 && !vm.scanning && vm.batch == null) {
+                Row(
+                    Modifier.fillMaxWidth().clickable { vm.openImport() }
+                        .background(Color(0xFF1C2E3A)).padding(horizontal = 16.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(Icons.Default.Download, null, tint = Accent, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        "${vm.importWaiting} new download${if (vm.importWaiting == 1) "" else "s"} to import",
+                        style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f),
+                    )
+                    Text("Review", color = Accent, style = MaterialTheme.typography.labelMedium)
                 }
             }
             vm.batch?.let { b ->
@@ -317,6 +337,10 @@ private fun SettingsDialog(vm: AppViewModel, onDismiss: () -> Unit) {
     var scanDays by remember { mutableStateOf(s.scanEveryDays) }
     var player by remember { mutableStateOf(vm.player) }
     val players = remember { vm.availablePlayers() }
+    var importDir by remember { mutableStateOf(vm.importDirs().joinToString("\n")) }
+    val dirList = importDir.lines().map { it.trim().trimEnd('/') }.filter { it.isNotEmpty() }
+    val importDirBad = if (dirList.isEmpty()) "Enter at least one folder"
+    else dirList.mapNotNull { d -> vm.importDirProblem(d)?.let { "${prettyPath(d)}: $it" } }.joinToString("\n").ifEmpty { null }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Settings") },
@@ -328,6 +352,14 @@ private fun SettingsDialog(vm: AppViewModel, onDismiss: () -> Unit) {
 
                 Section("Scan for new songs")
                 SCAN_CHOICES.forEach { (d, label) -> RadioRow(label, scanDays == d) { scanDays = d } }
+
+                Section("Import downloads")
+                OutlinedTextField(
+                    value = importDir, onValueChange = { importDir = it }, minLines = 2,
+                    label = { Text("Folders to watch for new songs and zips (one per line)") },
+                    isError = importDirBad != null,
+                    supportingText = { Text(importDirBad ?: "DRM-free downloads only (e.g. Bandcamp, Qobuz purchases).") },
+                )
 
                 Section("Lyrics")
                 SwitchRow("Write .lrc files (read by Walkman)", writeLrc) { writeLrc = it }
@@ -351,6 +383,10 @@ private fun SettingsDialog(vm: AppViewModel, onDismiss: () -> Unit) {
             TextButton(onClick = {
                 s.country = country.ifBlank { "ID" }; s.writeLrc = writeLrc; s.embedLyrics = embed; s.requireLyrics = requireLyrics
                 s.scanEveryDays = scanDays
+                if (importDirBad == null && dirList != vm.importDirs()) {
+                    s.importDirs = if (dirList == vm.defaultImportDirs()) null else dirList.joinToString("\n")
+                    vm.checkImports()
+                }
                 vm.requireLyrics = requireLyrics
                 vm.choosePlayer(player)
                 onDismiss()

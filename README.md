@@ -23,6 +23,10 @@ Aplikasi Android untuk melengkapi metadata lagu di Sony Walkman NW-A100 series (
   Bisa hapus file rusak saja, atau seluruh folder yang berisi file rusak (konfirmasi menyebut lagu bagus yang ikut terhapus).
 - Organize folders: susun ulang jadi `Artist/Album/lagu` (album artist dulu, "Various Artists" untuk kompilasi,
   subfolder CD1/Disc 2 dipertahankan, lirik & cover ikut). Selalu tampil pratinjau dulu; file tidak pernah ditimpa.
+- Import downloads: lagu dan zip baru tanpa DRM (mis. pembelian Bandcamp/Qobuz) di folder Download internal
+  dan microSD disalin ke `Artist/Album/lagu`. Tag yang kosong dicari online, lalu cover & lirik dilengkapi. File rusak,
+  yang masih diunduh, video .mp4, dan lagu yang sudah ada dilewati. Selalu tampil pratinjau dulu. Salinan di Download internal bisa
+  dihapus otomatis (Android 9 tidak mengizinkan WalkTag menghapus file di Download microSD).
 - Lagu dobel: judul+artis sama dan durasi hampir sama; versi kualitas tertinggi disimpan
   (lossless > bit depth > sample rate > bitrate), sisanya dihapus setelah konfirmasi.
 

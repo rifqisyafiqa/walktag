@@ -27,7 +27,7 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         // Opening the app scans for new files only when the last scan is older than the chosen interval.
-        if (hasStoragePermission() && vm.rootPath != null) vm.rescanIfDue()
+        if (hasStoragePermission() && vm.rootPath != null) { vm.rescanIfDue(); vm.checkImports() }
     }
 
     fun hasStoragePermission() =
@@ -57,7 +57,7 @@ fun WalkTagTheme(content: @Composable () -> Unit) {
 @Composable
 fun App(vm: AppViewModel) {
     val permLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { r ->
-        if (r.values.all { it }) vm.rescanIfDue() else vm.message = "Storage permission is needed to read your songs"
+        if (r.values.all { it }) { vm.rescanIfDue(); vm.checkImports() } else vm.message = "Storage permission is needed to read your songs"
     }
     val folderLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         if (uri != null) vm.onFolderPicked(uri)
@@ -66,7 +66,7 @@ fun App(vm: AppViewModel) {
         permLauncher.launch(arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE, Manifest.permission.WRITE_EXTERNAL_STORAGE))
     }
     BackHandler(enabled = vm.screen != Screen.HOME) {
-        if (vm.screen == Screen.EDITOR) vm.closeEditor() else vm.screen = Screen.HOME
+        when (vm.screen) { Screen.EDITOR -> vm.closeEditor(); Screen.IMPORT -> vm.closeImport(); else -> vm.screen = Screen.HOME }
     }
     when (vm.screen) {
         Screen.HOME -> HomeScreen(vm, onPickFolder = { folderLauncher.launch(null) })
@@ -75,5 +75,6 @@ fun App(vm: AppViewModel) {
         Screen.GENRES -> GenresScreen(vm)
         Screen.BROKEN -> BrokenScreen(vm)
         Screen.ORGANIZE -> OrganizeScreen(vm)
+        Screen.IMPORT -> ImportScreen(vm)
     }
 }

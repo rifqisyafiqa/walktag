@@ -44,17 +44,18 @@ object Organizer {
 
     private class Want(val t: Track, val artist: String, val album: String, val disc: String?)
 
-    fun plan(root: File, tracks: List<Track>): Plan {
-        val rootPath = root.absolutePath.trimEnd('/', '\\').replace('\\', '/')
-        val inRoot = tracks.filter { it.path.startsWith("$rootPath/") }
-        val skipped = mutableListOf<Skip>()
+    private fun rootPathOf(root: File) = root.absolutePath.trimEnd('/', '\\').replace('\\', '/')
 
+    /** Steps shared by [plan] and [planImport]: artist & album per song, one spelling each, target folder. */
+    private fun resolve(root: File, candidates: List<Track>, skipped: MutableList<Skip>, skipUnplayable: Boolean): Pair<List<Want>, (Want) -> String> {
+        val rootPath = rootPathOf(root)
         // 1) Artist and album for each song.
-        val sameAlbum = inRoot.filter { it.readError == null }
+        val sameAlbum = candidates.filter { it.readError == null }
             .groupBy { Library.folderOf(it.path) to key(it.album.trim()) }
         val wants = mutableListOf<Want>()
-        for (t in inRoot) {
+        for (t in candidates) {
             if (t.readError != null) { skipped += Skip(t, "Corrupt file"); continue }
+            if (skipUnplayable && t.playIssue != null) { skipped += Skip(t, "May not play (${t.playIssue})"); continue }
             val album = clean(t.album)
             if (album.isEmpty()) { skipped += Skip(t, "No album tag"); continue }
             var artist = clean(primaryArtist(t.albumArtist))
@@ -92,6 +93,14 @@ object Organizer {
             val al = albumName.getValue(key(w.artist) to key(w.album))
             return "$rootPath/$a/$al" + (w.disc?.let { "/$it" } ?: "")
         }
+        return wants to ::targetOf
+    }
+
+    fun plan(root: File, tracks: List<Track>): Plan {
+        val rootPath = rootPathOf(root)
+        val inRoot = tracks.filter { it.path.startsWith("$rootPath/") }
+        val skipped = mutableListOf<Skip>()
+        val (wants, targetOf) = resolve(root, inRoot, skipped, skipUnplayable = false)
 
         // 3) Group by current folder.
         var inPlace = 0
@@ -140,5 +149,43 @@ object Organizer {
             }
         }
         return Plan(rootPath, groups.sortedBy { key(it.target) }, inPlace, skipped)
+    }
+
+    private val IMAGES = setOf("jpg", "jpeg", "png")
+
+    /**
+     * Plan copying songs from outside the music folder (e.g. Download) into Artist/Album folders.
+     * Files are copied one by one; a song whose name is already taken at the destination is skipped,
+     * so nothing in the library is ever overwritten. Unplayable files are not imported.
+     */
+    fun planImport(root: File, incoming: List<Track>): Plan {
+        val rootPath = rootPathOf(root)
+        val outside = incoming.filter { !it.path.startsWith("$rootPath/") }
+        val skipped = mutableListOf<Skip>()
+        val (wants, targetOf) = resolve(root, outside, skipped, skipUnplayable = true)
+        val groups = mutableListOf<Group>()
+        val taken = HashSet<String>()
+        for ((source, ws) in wants.groupBy { Library.folderOf(it.t.path) }.toSortedMap()) {
+            val files = File(source).listFiles().orEmpty()
+            for ((target, tw) in ws.groupBy { targetOf(it) }) {
+                val ok = mutableListOf<Track>()
+                val extras = mutableListOf<String>()
+                for (w in tw) {
+                    val dest = "$target/${w.t.fileName}"
+                    if (File(dest).exists()) { skipped += Skip(w.t, "Already in your library"); continue }
+                    if (!taken.add(key(dest))) { skipped += Skip(w.t, "Same file name twice in this import"); continue }
+                    ok += w.t
+                    val base = key(w.t.baseName)
+                    files.filter { it.isFile && key(it.nameWithoutExtension) == base && it.extension.lowercase() in SIDECAR }
+                        .forEach { if (!File(target, it.name).exists() && taken.add(key("$target/${it.name}"))) extras += it.path.replace('\\', '/') }
+                }
+                if (ok.isEmpty()) continue
+                // Album art that sits next to the songs (cover.jpg, folder.jpg…).
+                files.filter { it.isFile && it.extension.lowercase() in IMAGES }
+                    .forEach { if (!File(target, it.name).exists() && taken.add(key("$target/${it.name}"))) extras += it.path.replace('\\', '/') }
+                groups += Group(source, target, ok, extras, wholeFolder = false)
+            }
+        }
+        return Plan(rootPath, groups.sortedBy { key(it.target) }, 0, skipped)
     }
 }

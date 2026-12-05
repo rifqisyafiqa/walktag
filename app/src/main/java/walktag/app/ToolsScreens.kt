@@ -39,6 +39,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.material3.Switch
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -134,6 +136,7 @@ private sealed interface DeleteAsk {
 fun BrokenScreen(vm: AppViewModel) {
     val folders = remember(vm.tracks) { vm.brokenFolders() }
     val suspects = remember(vm.tracks) { vm.suspectTracks() }
+    val suspectFolders = remember(vm.tracks) { vm.suspectFolders() }
     var ask by remember { mutableStateOf<DeleteAsk?>(null) }
     val allBroken = folders.flatMap { it.broken }
     val idle = vm.batch == null
@@ -197,30 +200,46 @@ fun BrokenScreen(vm: AppViewModel) {
                     Column(Modifier.padding(horizontal = 14.dp, vertical = 6.dp)) {
                         Header("May not play (${suspects.size})")
                         Text(
-                            "These open fine, but the audio looks damaged: cut short, empty, or with no length. " +
-                                "Play one to check. Nothing here is deleted unless you choose to.",
+                            "These open fine, but the audio looks damaged: cut short (an incomplete copy), empty, or in a format " +
+                                "most players can't play. Play one to check. Nothing here is deleted unless you choose to.",
                             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
-                        SmallOutlined(
-                            "Delete all ${suspects.size} (${fmtMb(suspects.sumOf { it.size })})",
-                            { ask = DeleteAsk.Files(suspects, "all ${suspects.size} files that may not play") }, enabled = idle,
-                            modifier = Modifier.padding(top = 4.dp),
-                        )
+                        Button(
+                            onClick = { ask = DeleteAsk.Files(suspects, "all ${suspects.size} files that may not play") }, enabled = idle,
+                            colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                            modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
+                        ) { Text("Delete only these files (${fmtMb(suspects.sumOf { it.size })})") }
+                        OutlinedButton(
+                            onClick = { ask = DeleteAsk.Folders(suspectFolders) }, enabled = idle,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text("Delete all ${suspectFolders.size} folders that hold them", color = MaterialTheme.colorScheme.error)
+                        }
                     }
                 }
-                items(suspects, key = { "s:" + it.path }) { t ->
-                    Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Column(Modifier.weight(1f)) {
-                            Text(t.fileName, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Text(t.playIssue ?: "", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error)
-                            Text(
-                                "${prettyPath(Library.folderOf(t.path))} · ${fmtDur(t.durationSec)} · ${fmtMb(t.size)}",
-                                style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1, overflow = TextOverflow.Ellipsis,
-                            )
+                items(suspectFolders, key = { "sf:" + it.folder }) { f ->
+                    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp)) {
+                        Text(prettyPath(f.folder), fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        Text(
+                            "${f.broken.size} of ${f.audioCount} songs may not play" +
+                                if (f.goodCount > 0) " · ${f.goodCount} play fine" else "",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (f.suggestFolder) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        f.broken.take(6).forEach { t ->
+                            Text("• ${t.fileName} (${fmtDur(t.durationSec)}, ${fmtMb(t.size)})", style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text("   ${t.playIssue}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error, maxLines = 2, overflow = TextOverflow.Ellipsis)
                         }
-                        TextButton(onClick = { ask = DeleteAsk.Files(listOf(t), t.fileName) }, enabled = idle) {
-                            Text("Delete", color = MaterialTheme.colorScheme.error)
+                        if (f.broken.size > 6) Text("• …and ${f.broken.size - 6} more", style = MaterialTheme.typography.bodySmall)
+                        Spacer(Modifier.height(4.dp))
+                        Row {
+                            SmallOutlined(
+                                if (f.broken.size == 1) "Delete this file" else "Delete these (${f.broken.size})",
+                                { ask = DeleteAsk.Files(f.broken, if (f.broken.size == 1) f.broken.single().fileName else "${f.broken.size} files in ${f.folder.substringAfterLast('/')}") },
+                                enabled = idle,
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            SmallOutlined("Delete folder", { ask = DeleteAsk.Folders(listOf(f)) }, enabled = idle)
                         }
                     }
                     HorizontalDivider()
@@ -260,12 +279,12 @@ private fun DeleteFoldersDialog(folders: List<BrokenFolder>, onDismiss: () -> Un
             Column(Modifier.verticalScroll(rememberScrollState())) {
                 Text(
                     "Everything in ${if (one) "it" else "them"} is deleted permanently: ${folders.sumOf { it.audioCount }} songs " +
-                        "(${folders.sumOf { it.broken.size }} corrupt, $good that still play fine), plus lyrics, covers and any other files. This can't be undone.",
+                        "(${folders.sumOf { it.broken.size }} damaged, $good that still play fine), plus lyrics, covers and any other files. This can't be undone.",
                 )
                 Spacer(Modifier.height(8.dp))
                 folders.take(30).forEach { f ->
                     Text(
-                        "• ${f.folder.substringAfterLast('/')} — ${f.broken.size} corrupt" + if (f.goodCount > 0) ", ${f.goodCount} good" else "",
+                        "• ${f.folder.substringAfterLast('/')} — ${f.broken.size} damaged" + if (f.goodCount > 0) ", ${f.goodCount} good" else "",
                         style = MaterialTheme.typography.bodySmall,
                         color = if (f.goodCount > 0) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
                     )
@@ -430,3 +449,163 @@ private fun ExampleTree(plan: Organizer.Plan) {
 }
 
 fun fmtMb(bytes: Long): String = if (bytes < 1_048_576) "%.0f KB".format(bytes / 1024.0) else "%.0f MB".format(bytes / 1_048_576.0)
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun ImportScreen(vm: AppViewModel) {
+    val prep = vm.importPrep
+    val plan = prep?.plan
+    var off by remember(prep) { mutableStateOf(emptySet<String>()) }
+    var deleteOriginals by remember { mutableStateOf(vm.settings.importDelete) }
+    var confirm by remember { mutableStateOf(false) }
+    val chosen = plan?.groups.orEmpty().filter { it.key !in off }
+    val songs = chosen.sumOf { it.tracks.size }
+    val bytes = chosen.sumOf { it.bytes }
+
+    Scaffold(
+        topBar = { TopAppBar(navigationIcon = { BackIcon { vm.closeImport() } }, title = { Text("Import downloads") }) },
+        snackbarHost = { MessageBar(vm) },
+        bottomBar = {
+            if (plan != null && plan.groups.isNotEmpty()) {
+                Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp)) {
+                    Row(Modifier.fillMaxWidth().clickable { deleteOriginals = !deleteOriginals }, verticalAlignment = Alignment.CenterVertically) {
+                        Text("Delete the downloaded copies after import", Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
+                        Switch(checked = deleteOriginals, onCheckedChange = { deleteOriginals = it })
+                    }
+                    if (deleteOriginals && (prep?.cantDelete ?: 0) > 0) Text(
+                        "${prep?.cantDelete} downloads are on the microSD, outside the music folder: Android won't let WalkTag delete those, so they stay.",
+                        style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Button(onClick = { confirm = true }, enabled = songs > 0 && vm.batch == null, modifier = Modifier.fillMaxWidth()) {
+                        Text("Import $songs songs (${fmtMb(bytes)})…")
+                    }
+                }
+            }
+        },
+    ) { pad ->
+        if (prep == null || plan == null) {
+            Box(Modifier.padding(pad).fillMaxSize(), contentAlignment = Alignment.Center) {
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(20.dp)) {
+                    CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp); Spacer(Modifier.width(10.dp))
+                    Text(vm.importStatus ?: "Building preview…")
+                }
+            }
+            return@Scaffold
+        }
+        val root = plan.root
+        fun rel(p: String) = p.removePrefix(root).trimStart('/').ifEmpty { "(music folder)" }
+        LazyColumn(Modifier.padding(pad).fillMaxSize()) {
+            item {
+                Column(Modifier.padding(horizontal = 14.dp)) {
+                    Text(
+                        "New songs in ${prep.importDirs.joinToString(" and ") { prettyPath(it) }} are copied into  Artist › Album › song  in your music folder. " +
+                            "Zip files are unpacked first. Covers and lyrics are completed afterwards, and your music player is told about them. " +
+                            "This is only a preview: nothing is copied until you tap Import.",
+                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        "${plan.moveCount} songs ready · ${plan.skipped.size} skipped" +
+                            if (prep.downloading > 0) " · ${prep.downloading} still downloading (ignored)" else "",
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    if (prep.edits.isNotEmpty()) {
+                        Text("${prep.edits.size} songs had missing tags; they were found online and are written to the imported copy.", style = MaterialTheme.typography.labelSmall, color = Accent)
+                    }
+                    prep.notes.forEach { Text("⚠ $it", style = MaterialTheme.typography.labelSmall, color = Color(0xFFFFB74D)) }
+                    if (plan.groups.isEmpty() && plan.skipped.isEmpty()) {
+                        Spacer(Modifier.height(16.dp)); Text("Nothing new to import.")
+                    }
+                    if (plan.groups.isNotEmpty()) {
+                        Header("Example")
+                        ImportExample(prep)
+                    }
+                }
+            }
+            if (plan.groups.isNotEmpty()) {
+                item { Column(Modifier.padding(horizontal = 14.dp)) { Header("Will import (${plan.groups.size} albums) — untick to leave one in Download") } }
+            }
+            items(plan.groups, key = { "i:" + it.key }) { g ->
+                Row(
+                    Modifier.fillMaxWidth().clickable { off = if (g.key in off) off - g.key else off + g.key }.padding(horizontal = 6.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.Top,
+                ) {
+                    Checkbox(checked = g.key !in off, onCheckedChange = { off = if (it) off - g.key else off + g.key })
+                    Column(Modifier.weight(1f).padding(top = 4.dp)) {
+                        Text(rel(g.target), fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        Text("from  ${prep.label(g.source)}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        val looked = g.tracks.count { it.path in prep.edits }
+                        Text(
+                            "${g.tracks.size} songs · ${fmtMb(g.bytes)}" +
+                                (if (g.extras.isNotEmpty()) " + ${g.extras.size} other files (lyrics, cover…)" else "") +
+                                if (looked > 0) " · tags found online for $looked" else "",
+                            style = MaterialTheme.typography.labelSmall, color = Accent,
+                        )
+                        g.tracks.take(3).forEach { Text("♪ ${it.fileName}", style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                        if (g.tracks.size > 3) Text("…and ${g.tracks.size - 3} more", style = MaterialTheme.typography.labelSmall)
+                    }
+                }
+                HorizontalDivider()
+            }
+            if (plan.skipped.isNotEmpty()) {
+                item {
+                    Column(Modifier.padding(horizontal = 14.dp)) {
+                        Header("Skipped (${plan.skipped.size}) — left where they are")
+                        plan.skipped.groupBy { it.reason.substringBefore(" (") }.forEach { (reason, list) ->
+                            Text("$reason: ${list.size}", fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 4.dp))
+                            list.take(5).forEach { s ->
+                                Text("• ${prep.label(s.track.path)}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                            if (list.size > 5) Text("• …and ${list.size - 5} more", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        Spacer(Modifier.height(16.dp))
+                    }
+                }
+            }
+        }
+    }
+
+    if (confirm && prep != null) {
+        AlertDialog(
+            onDismissRequest = { confirm = false },
+            title = { Text("Import $songs songs?") },
+            text = {
+                Text(
+                    "Songs from ${chosen.size} albums are copied into Artist / Album folders (${fmtMb(bytes)}), with their lyrics and covers. " +
+                        "Nothing in your music folder is overwritten.\n\n" +
+                        (if (deleteOriginals) "After each song is copied and checked, its downloaded copy (and the zip, once fully imported) is deleted from ${prep.importDirs.joinToString(" and ") { prettyPath(it) }}."
+                        else "The downloaded copies stay in ${prep.importDirs.joinToString(" and ") { prettyPath(it) }}.") +
+                        "\n\nKeep the Walkman on while it runs.",
+                )
+            },
+            confirmButton = { TextButton(onClick = { confirm = false; vm.runImport(prep!!, chosen, deleteOriginals) }) { Text("Import") } },
+            dismissButton = { TextButton(onClick = { confirm = false }) { Text("Cancel") } },
+        )
+    }
+}
+
+@Composable
+private fun ImportExample(prep: AppViewModel.ImportPrep) {
+    val plan = prep.plan
+    val root = plan.root
+    val sample = plan.groups.take(3)
+    val mono = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace, fontSize = 11.sp)
+    Column(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceContainer, RoundedCornerShape(8.dp)).padding(10.dp)) {
+        Text("In Download", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        sample.forEach { g ->
+            Text(prep.label(g.source).let { if (it.startsWith("📦")) it else "📁 $it" }, style = mono, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            Text("    ♪ " + g.tracks.first().fileName, style = mono, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        Spacer(Modifier.height(8.dp))
+        Text("After import", style = MaterialTheme.typography.labelMedium, color = Accent)
+        Text("📁 " + root.substringAfterLast('/'), style = mono)
+        sample.groupBy { it.target.removePrefix("$root/").substringBefore('/') }.forEach { (artist, gs) ->
+            Text("  └ 📁 $artist", style = mono, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            gs.forEach { g ->
+                Text("      └ 📁 " + g.target.removePrefix("$root/$artist/"), style = mono, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                g.tracks.take(2).forEach { Text("          ♪ ${it.fileName}", style = mono, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                if (g.tracks.size > 2) Text("          … ${g.tracks.size - 2} more", style = mono)
+            }
+        }
+    }
+}

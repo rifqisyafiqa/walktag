@@ -150,6 +150,33 @@ class Storage(private val ctx: Context) {
         if (!dst.exists()) throw IOException("Move did not complete: ${src.name}")
     }
 
+    /**
+     * Copy a file from outside the music folder (e.g. Download) to [dest] inside it.
+     * Never overwrites; a partial copy is removed and reported.
+     */
+    fun copyIn(src: File, dest: String) {
+        val d = File(dest)
+        if (d.exists()) throw IOException("Already exists: ${d.name}")
+        ensureDir(d.parent!!)
+        try {
+            openOut(dest).use { out -> src.inputStream().use { it.copyTo(out, 256 * 1024) } }
+            if (d.length() != src.length()) throw IOException("Copy incomplete: ${d.name}")
+        } catch (e: Throwable) {
+            runCatching { delete(dest) }
+            throw e
+        }
+    }
+
+    /** Delete a file outside the music folder (internal storage, e.g. Download). */
+    fun deleteLocal(path: String): Boolean {
+        val ok = runCatching { File(path).delete() }.getOrDefault(false)
+        if (ok) removeFromMediaStore(path)
+        return ok
+    }
+
+    /** Free space on the music folder's card. */
+    fun freeBytes(): Long = rootPath?.let { runCatching { android.os.StatFs(it).availableBytes }.getOrNull() } ?: Long.MAX_VALUE
+
     private fun removeFromMediaStore(path: String) {
         runCatching {
             cr.delete(MediaStore.Files.getContentUri("external"), MediaStore.MediaColumns.DATA + "=?", arrayOf(path))

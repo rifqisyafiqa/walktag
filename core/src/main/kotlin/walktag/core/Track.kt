@@ -29,8 +29,8 @@ data class Track(
     val readError: String? = null,
     /** Tags read fine, but the audio itself looks damaged (cut short, empty data, no length). */
     val playIssue: String? = null,
-    /** [playIssue] has been checked for this version of the file. */
-    val probed: Boolean = false,
+    /** Version of the checks [playIssue] came from ([Playability.VERSION]); older results are redone. */
+    val probe: Int = 0,
 ) {
     val fileName: String get() = path.substringAfterLast('/')
     val baseName: String get() = fileName.substringBeforeLast('.')
@@ -69,12 +69,70 @@ enum class Missing(val label: String) {
     TITLE("Title"), ARTIST("Artist"), ALBUM("Album"), COVER("Cover"), LYRICS("Lyrics")
 }
 
+/**
+ * Reads the COMM chunk of AIFF/AIFC files. jaudiotagger can't work out the length of some of them
+ * (e.g. IMA4-compressed AIFC from Enhanced CDs), which would otherwise show as 0:00.
+ */
+object Aiff {
+    /** Uncompressed AIFC types (plain PCM / float). */
+    val PCM = setOf("NONE", "sowt", "twos", "raw ", "fl32", "FL32", "fl64", "FL64", "in24", "in32", "")
+
+    class Info(val channels: Int, val frames: Long, val bits: Int, val rate: Double, val compression: String) {
+        val durationSec: Double get() = if (rate <= 0) 0.0 else frames * (if (compression == "ima4") 64 else 1) / rate
+    }
+
+    fun read(f: File): Info? = runCatching {
+        RandomAccessFile(f, "r").use { r ->
+            val head = ByteArray(12); r.readFully(head)
+            if (String(head, 0, 4, Charsets.ISO_8859_1) != "FORM") return null
+            val form = String(head, 8, 4, Charsets.ISO_8859_1)
+            if (form != "AIFF" && form != "AIFC") return null
+            val len = r.length()
+            while (r.filePointer + 8 <= len) {
+                val idb = ByteArray(4); r.readFully(idb)
+                val id = String(idb, Charsets.ISO_8859_1)
+                val size = r.readInt().toLong() and 0xffffffffL
+                val start = r.filePointer
+                if (id == "COMM") {
+                    val ch = r.readUnsignedShort()
+                    val frames = r.readInt().toLong() and 0xffffffffL
+                    val bits = r.readUnsignedShort()
+                    val ext = ByteArray(10); r.readFully(ext)
+                    val comp = if (form == "AIFC" && size >= 22) ByteArray(4).also { r.readFully(it) }.toString(Charsets.ISO_8859_1) else "NONE"
+                    return Info(ch, frames, bits, extended(ext), comp)
+                }
+                r.seek(start + size + (size and 1))
+            }
+            null
+        }
+    }.getOrNull()
+
+    /** 80-bit IEEE extended float (big-endian), as used for the sample rate. */
+    private fun extended(b: ByteArray): Double {
+        val exp = ((b[0].toInt() and 0x7f) shl 8) or (b[1].toInt() and 0xff)
+        var mant = 0L
+        for (i in 2..9) mant = (mant shl 8) or (b[i].toLong() and 0xff)
+        if (exp == 0 && mant == 0L) return 0.0
+        val m = (mant ushr 1).toDouble() * 2.0 // keep it positive
+        val v = m * Math.pow(2.0, (exp - 16383 - 63).toDouble())
+        return if (b[0].toInt() and 0x80 != 0) -v else v
+    }
+}
+
 /** Cheap checks for files whose tags read fine but whose audio probably won't play properly. */
 object Playability {
+    /** Bump when the checks change, so cached results are checked again. */
+    const val VERSION = 2
     private const val WINDOW = 4096
+
+    fun isAiff(t: Track) = t.ext == "aif" || t.ext == "aiff" || t.ext == "aifc"
 
     fun check(f: File, t: Track): String? {
         if (t.readError != null) return null
+        if (isAiff(t)) {
+            val a = Aiff.read(f)
+            if (a != null && a.compression !in Aiff.PCM) return "Compressed AIFF (${a.compression.trim()}), which most players can't play"
+        }
         if (t.durationSec < 1.0) return "No audio length (0:00)"
         val kbps = t.size * 8.0 / t.durationSec / 1000.0
         if (t.lossless && t.sampleRate > 0 && t.bitDepth > 0 && t.ext != "dsf" && t.ext != "dff") {
