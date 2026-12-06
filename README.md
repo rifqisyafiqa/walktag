@@ -17,6 +17,12 @@ Aplikasi Android untuk melengkapi metadata lagu di Sony Walkman NW-A100 series (
   Hanya lagu baru atau yang berubah yang dicari lagi (gangguan koneksi tidak dihitung). Riwayat bisa dihapus
   di Pengaturan, atau centang "Cek ulang yang sudah pernah dicari".
 - Cover & lirik dicari dulu di folder lagu (cover.jpg/front.jpg, .txt/.lrc bernama sama), baru ditawarkan dari internet.
+  Lagu tanpa cover memakai cover lagu lain dari album yang sama (Poweramp menampilkan album tanpa cover
+  bila sebagian lagunya tidak bercover), juga setelah pencarian online hanya cocok untuk sebagian lagu album.
+- Cover untuk semua pemutar: setiap selesai pindai, cover yang tidak tampil di sebagian pemutar diperbaiki otomatis
+  (PNG/gambar terlalu besar, JPEG progresif, gambar bertanda "Other" bukan "Front cover") menjadi JPEG baseline 600 px
+  bertanda Front cover; album CUE tanpa gambar di foldernya diberi `cover.jpg`. Data audio FLAC dicek tidak berubah.
+  Poweramp diminta full rescan supaya cover baru tampil. Bisa dimatikan di Settings, atau dijalankan dari menu.
 - Terapkan album hasil online ke semua lagu di folder yang sama; genre ikut diisi.
 - Rapikan genre: ejaan/bahasa berbeda untuk genre yang sama disatukan (opsional: subgenre ke induknya).
 - File rusak: file yang tidak bisa dibuka, plus penanda **May not play** (durasi 0, terpotong, data kosong).
@@ -27,6 +33,8 @@ Aplikasi Android untuk melengkapi metadata lagu di Sony Walkman NW-A100 series (
   dan microSD disalin ke `Artist/Album/lagu`. Tag yang kosong dicari online, lalu cover & lirik dilengkapi. File rusak,
   yang masih diunduh, video .mp4, dan lagu yang sudah ada dilewati. Selalu tampil pratinjau dulu. Salinan di Download internal bisa
   dihapus otomatis (Android 9 tidak mengizinkan WalkTag menghapus file di Download microSD).
+- Folder kosong (tanpa file apa pun) di folder musik dihapus otomatis setiap selesai pindai, juga setelah
+  menghapus lagu dobel/file rusak. Folder tersembunyi dan folder bawaan Android tidak disentuh; bisa dimatikan di Settings.
 - Lagu dobel: judul+artis sama dan durasi hampir sama; versi kualitas tertinggi disimpan
   (lossless > bit depth > sample rate > bitrate), sisanya dihapus setelah konfirmasi.
 

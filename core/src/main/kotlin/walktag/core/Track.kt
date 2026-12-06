@@ -31,12 +31,20 @@ data class Track(
     val playIssue: String? = null,
     /** Version of the checks [playIssue] came from ([Playability.VERSION]); older results are redone. */
     val probe: Int = 0,
+    /** Why the embedded cover may not show in some players ([CoverCheck.issue]); null = fine or none. */
+    val coverIssue: String? = null,
+    /** Version of the cover checks [coverIssue] came from ([CoverCheck.VERSION]). */
+    val coverProbe: Int = 0,
+    /** Song of a CUE album whose folder has no cover image; worked out again on every scan. */
+    val cueNoFolderCover: Boolean = false,
 ) {
     val fileName: String get() = path.substringAfterLast('/')
     val baseName: String get() = fileName.substringBeforeLast('.')
     val ext: String get() = fileName.substringAfterLast('.', "").lowercase()
     val hasLyrics: Boolean get() = hasEmbeddedLyrics || hasLrc
     val displayTitle: String get() = title.ifBlank { baseName }
+    /** Why the album cover may not show in every player, or null. */
+    val coverProblem: String? get() = coverIssue ?: if (cueNoFolderCover && hasCover) CoverCheck.CUE_NO_FOLDER_COVER else null
 
     fun missing(): List<Missing> = buildList {
         if (title.isBlank()) add(Missing.TITLE)

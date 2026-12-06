@@ -200,11 +200,14 @@ class Storage(private val ctx: Context) {
         if (existing.isNotEmpty()) MediaScannerConnection.scanFile(ctx, existing, null, null)
     }
 
-    /** Ask Poweramp to rescan its library (it only re-reads files that changed). */
-    fun powerampRescan(): Boolean = runCatching {
+    /**
+     * Ask Poweramp to rescan its library (it only re-reads files that changed).
+     * [full] also makes Poweramp read changed album art again (a normal rescan keeps the old art cached).
+     */
+    fun powerampRescan(full: Boolean = false): Boolean = runCatching {
         val i = Intent("com.maxmpz.audioplayer.ACTION_SCAN_DIRS")
             .setComponent(ComponentName(POWERAMP, "com.maxmpz.audioplayer.player.PowerampAPIReceiver"))
-            .putExtra("fullRescan", false)
+            .putExtra("fullRescan", full)
             .putExtra("cause", "WalkTag changed tags")
         ctx.sendBroadcast(i)
         true

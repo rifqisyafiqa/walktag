@@ -28,6 +28,7 @@ import androidx.compose.material.icons.filled.Category
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Refresh
@@ -106,6 +107,10 @@ fun HomeScreen(vm: AppViewModel, onPickFolder: () -> Unit) {
                             DropdownMenuItem(
                                 text = { Text("Tidy genres") }, leadingIcon = { Icon(Icons.Default.Category, null) },
                                 enabled = vm.tracks.isNotEmpty(), onClick = { menu = false; vm.screen = Screen.GENRES },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Fix covers for all players") }, leadingIcon = { Icon(Icons.Default.Image, null) },
+                                enabled = vm.tracks.isNotEmpty() && vm.batch == null, onClick = { menu = false; vm.fixCoversNow() },
                             )
                             DropdownMenuItem(
                                 text = { Text("Corrupt files") }, leadingIcon = { Icon(Icons.Default.Warning, null) },
@@ -335,6 +340,8 @@ private fun SettingsDialog(vm: AppViewModel, onDismiss: () -> Unit) {
     var embed by remember { mutableStateOf(s.embedLyrics) }
     var requireLyrics by remember { mutableStateOf(s.requireLyrics) }
     var scanDays by remember { mutableStateOf(s.scanEveryDays) }
+    var cleanEmpty by remember { mutableStateOf(s.cleanEmptyFolders) }
+    var fixCovers by remember { mutableStateOf(s.fixCovers) }
     var player by remember { mutableStateOf(vm.player) }
     val players = remember { vm.availablePlayers() }
     var importDir by remember { mutableStateOf(vm.importDirs().joinToString("\n")) }
@@ -352,6 +359,8 @@ private fun SettingsDialog(vm: AppViewModel, onDismiss: () -> Unit) {
 
                 Section("Scan for new songs")
                 SCAN_CHOICES.forEach { (d, label) -> RadioRow(label, scanDays == d) { scanDays = d } }
+                SwitchRow("Delete empty folders after each scan", cleanEmpty) { cleanEmpty = it }
+                SwitchRow("Fix album covers every player can show, after each scan", fixCovers) { fixCovers = it }
 
                 Section("Import downloads")
                 OutlinedTextField(
@@ -382,7 +391,7 @@ private fun SettingsDialog(vm: AppViewModel, onDismiss: () -> Unit) {
         confirmButton = {
             TextButton(onClick = {
                 s.country = country.ifBlank { "ID" }; s.writeLrc = writeLrc; s.embedLyrics = embed; s.requireLyrics = requireLyrics
-                s.scanEveryDays = scanDays
+                s.scanEveryDays = scanDays; s.cleanEmptyFolders = cleanEmpty; s.fixCovers = fixCovers
                 if (importDirBad == null && dirList != vm.importDirs()) {
                     s.importDirs = if (dirList == vm.defaultImportDirs()) null else dirList.joinToString("\n")
                     vm.checkImports()

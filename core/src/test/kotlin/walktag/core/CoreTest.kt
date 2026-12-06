@@ -464,4 +464,106 @@ class CoreTest {
         assertTrue(Lrc.isSynced(ly.best), "lirik bertimestamp")
         println("Lirik: ${ly.best.lines().take(2)}")
     }
+
+    @Test fun coverDonor() {
+        fun t(path: String, album: String, artist: String = "The Alchemist", aa: String = "", cover: Boolean = false) =
+            Track(path = path, size = 1, lastModified = 1, album = album, artist = artist, albumArtist = aa, hasCover = cover)
+        val noArt = t("/m/The Alchemist/1st Infantry/01.flac", "1st Infantry", artist = "The Alchemist feat. Prodigy")
+        val withArt = t("/m/The Alchemist/1st Infantry/02.flac", "1st Infantry", cover = true)
+        val elsewhere = t("/m/Alchemist/1st Infantry/03.flac", "1st infantry ", cover = true)
+        val otherAlbum = t("/m/The Alchemist/1st Infantry/04.flac", "Chemical Warfare", cover = true)
+        // Folder sama + album sama, walau artisnya "feat." berbeda.
+        assertEquals(withArt, Library.coverDonor(noArt, listOf(noArt, otherAlbum, elsewhere, withArt)))
+        // Folder lain: harus artis album sama.
+        val lone = t("/m/Alchemist/1st Infantry/05.flac", "1st Infantry")
+        assertEquals(withArt, Library.coverDonor(lone, listOf(lone, withArt)))
+        assertEquals(null, Library.coverDonor(t("/x/Other/a.mp3", "1st Infantry", artist = "Someone"), listOf(withArt)))
+        // Album kosong / album lain: tidak ada donor.
+        assertEquals(null, Library.coverDonor(t("/m/The Alchemist/1st Infantry/06.flac", ""), listOf(withArt)))
+        assertEquals(null, Library.coverDonor(t("/m/x/a.flac", "Smile"), listOf(otherAlbum)))
+        // Tidak memakai lagu yang rusak.
+        assertEquals(null, Library.coverDonor(noArt, listOf(withArt.copy(readError = "bad"))))
+    }
+
+    @Test fun emptyFolders() {
+        val root = Files.createTempDirectory("music").toFile()
+        File(root, "A/Album1").mkdirs(); File(root, "A/Album1/song.mp3").writeText("x")
+        File(root, "A/Empty/Sub/Deeper").mkdirs()            // kosong bertingkat → satu folder teratas
+        File(root, "B/Cover").mkdirs(); File(root, "B/Cover/cover.jpg").writeText("x") // bukan lagu tapi tetap file
+        File(root, "C").mkdirs()                             // kosong
+        File(root, ".hidden").mkdirs()                       // tersembunyi: dilewati
+        File(root, "D/.thumbs").mkdirs()                     // hanya berisi folder tersembunyi kosong → kosong
+        val found = Library.emptyFolders(root).map { it.relativeTo(root).path.replace('\\', '/') }.sorted()
+        assertEquals(listOf("A/Empty", "C", "D"), found)
+        assertTrue(Library.emptyFolders(File(root, "A/Album1")).isEmpty())
+        // Folder yang baru saja dibuat tidak disentuh.
+        File(root, "C").setLastModified(System.currentTimeMillis())
+        val old = System.currentTimeMillis() - 3_600_000
+        listOf("A/Empty", "A/Empty/Sub", "A/Empty/Sub/Deeper", "D", "D/.thumbs").forEach { File(root, it).setLastModified(old - 1000) }
+        val recent = Library.emptyFolders(root, olderThan = old).map { it.relativeTo(root).path.replace('\\', '/') }.sorted()
+        assertEquals(listOf("A/Empty", "D"), recent)
+    }
+
+    private fun image(w: Int, h: Int, format: String, progressive: Boolean = false): ByteArray {
+        val img = java.awt.image.BufferedImage(w, h, java.awt.image.BufferedImage.TYPE_INT_RGB)
+        val out = java.io.ByteArrayOutputStream()
+        if (format == "jpg") {
+            val wr = javax.imageio.ImageIO.getImageWritersByFormatName("jpg").next()
+            val p = wr.defaultWriteParam
+            if (progressive) p.progressiveMode = javax.imageio.ImageWriteParam.MODE_DEFAULT
+            javax.imageio.ImageIO.createImageOutputStream(out).use { os -> wr.output = os; wr.write(null, javax.imageio.IIOImage(img, null, null), p) }
+        } else javax.imageio.ImageIO.write(img, format, out)
+        return out.toByteArray()
+    }
+
+    @Test fun coverCheck() {
+        val good = image(600, 600, "jpg")
+        CoverCheck.imageInfo(good)!!.let { assertEquals("jpeg", it.format); assertEquals(600, it.width); assertFalse(it.progressive) }
+        assertEquals(null, CoverCheck.issue(listOf(CoverCheck.Pic(3, "image/jpeg", good))))
+        assertEquals(null, CoverCheck.issue(emptyList()))
+        // Marked "Other": Poweramp shows nothing. MP4 has no picture type, so it's fine there.
+        assertTrue(CoverCheck.issue(listOf(CoverCheck.Pic(0, "image/jpeg", good)))!!.contains("Other"))
+        assertEquals(null, CoverCheck.issue(listOf(CoverCheck.Pic(0, "image/jpeg", good)), typed = false))
+        // Only the first picture counts: players take that one.
+        assertTrue(CoverCheck.issue(listOf(CoverCheck.Pic(4, "image/jpeg", good), CoverCheck.Pic(3, "image/jpeg", good))) != null)
+        val prog = image(600, 600, "jpg", progressive = true)
+        assertTrue(CoverCheck.imageInfo(prog)!!.progressive)
+        assertTrue(CoverCheck.issue(listOf(CoverCheck.Pic(3, "image/jpeg", prog)))!!.contains("progressive"))
+        val big = image(3000, 3000, "png")
+        CoverCheck.imageInfo(big)!!.let { assertEquals("png", it.format); assertEquals(3000, it.height) }
+        assertTrue(CoverCheck.issue(listOf(CoverCheck.Pic(3, "image/png", big)))!!.contains("too large"))
+        assertTrue(CoverCheck.issue(listOf(CoverCheck.Pic(3, "image/png", image(500, 500, "png"))))!!.contains("PNG"))
+        assertTrue(CoverCheck.issue(listOf(CoverCheck.Pic(3, "image/jpeg", image(1600, 1600, "jpg"))))!!.contains("too large"))
+        assertEquals("gif", CoverCheck.imageInfo(image(10, 20, "gif"))!!.format)
+        assertTrue(CoverCheck.issue(listOf(CoverCheck.Pic(3, "image/jpeg", ByteArray(100) { 7 })))!!.contains("can't be read"))
+    }
+
+    @Test fun cueFolderNeedsCover() {
+        val root = Files.createTempDirectory("cue").toFile()
+        val a = File(root, "Album A").apply { mkdirs() }
+        val b = File(root, "Album B").apply { mkdirs() }
+        File(a, "album.cue").writeText("FILE \"album.flac\" WAVE")
+        File(b, "album.cue").writeText("FILE \"album.flac\" WAVE")
+        File(b, "cover.jpg").writeBytes(image(600, 600, "jpg"))
+        val ts = mutableListOf(
+            Track(File(a, "album.flac").invariantSeparatorsPath, 1, 1, hasCover = true),
+            Track(File(b, "album.flac").invariantSeparatorsPath, 1, 1, hasCover = true),
+        )
+        Library.markCueFolders(ts)
+        assertEquals(CoverCheck.CUE_NO_FOLDER_COVER, ts[0].coverProblem)
+        assertEquals(null, ts[1].coverProblem)
+        File(a, "cover.jpg").writeBytes(image(600, 600, "jpg"))
+        Library.markCueFolders(ts)
+        assertEquals(null, ts[0].coverProblem)
+    }
+
+    @Test fun flacCoverFixKeepsAudio() {
+        assumeTrue("ffmpeg tidak ada", hasFfmpeg)
+        val f = makeAudio("fix/a.flac", "-c:a", "flac")
+        val before = CoverCheck.flacAudioHash(f)
+        assertNotNull(before)
+        TagIO.write(f, TagEdit(cover = CoverChange.Set(Cover(jpeg, "image/jpeg", 600, 600))))
+        assertEquals(before, CoverCheck.flacAudioHash(f))
+        assertEquals(null, TagIO.read(f).coverIssue)
+    }
 }

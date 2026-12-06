@@ -53,6 +53,72 @@ object Library {
 
     fun folderOf(path: String): String = path.substringBeforeLast('/', "")
 
+    private fun norm(s: String) = s.trim().lowercase()
+    private fun albumArtistOf(t: Track) = norm(t.albumArtist.ifBlank { t.artist })
+
+    /**
+     * Lagu lain dari album yang sama yang sudah punya cover, untuk mengisi lagu yang belum.
+     * Album sama = judul album sama, dan (folder sama atau artis album sama). Lagu di folder yang sama didahulukan.
+     * Null bila album kosong atau tidak ada lagu lain bercover (pemutar seperti Poweramp mengambil cover album
+     * dari salah satu lagu, jadi album yang sebagian lagunya tanpa cover bisa tampil tanpa cover).
+     */
+    fun coverDonor(t: Track, all: List<Track>): Track? {
+        val album = norm(t.album)
+        if (album.isEmpty()) return null
+        val folder = folderOf(t.path)
+        val same = all.filter { it.path != t.path && it.hasCover && it.readError == null && norm(it.album) == album }
+        return same.firstOrNull { folderOf(it.path) == folder }
+            ?: same.firstOrNull { albumArtistOf(it) == albumArtistOf(t) }
+    }
+
+    /** Folder standar Android di akar penyimpanan: tidak pernah dihapus walau kosong. */
+    private val SYSTEM_DIRS = setOf(
+        "android", "lost.dir", "dcim", "download", "music", "movies", "pictures", "podcasts",
+        "ringtones", "alarms", "notifications", "audiobooks", "documents", "recordings",
+    )
+
+    /**
+     * Folder di dalam [root] yang tidak berisi file sama sekali (subfoldernya pun kosong).
+     * Hanya folder teratas yang dikembalikan: menghapusnya ikut menghapus subfolder kosongnya.
+     * [root] sendiri, folder tersembunyi (".…") dan folder standar Android di akar penyimpanan dilewati.
+     */
+    fun emptyFolders(root: File, olderThan: Long = Long.MAX_VALUE): List<File> {
+        val out = ArrayList<File>()
+        // Folder yang baru dibuat/diubah (mis. sedang disalin dari PC) dianggap berisi supaya tidak terhapus di tengah salin.
+        fun hasFile(dir: File): Boolean {
+            if (dir.lastModified() > olderThan) return true
+            val kids = dir.listFiles() ?: return true // tidak bisa dibaca: anggap berisi
+            return kids.any { it.isFile || (it.isDirectory && hasFile(it)) }
+        }
+        val volumeRoot = root.absolutePath.trimEnd('/').let { p ->
+            p.matches(Regex("/storage/emulated/\\d+")) || p.matches(Regex("/storage/[^/]+")) && !p.endsWith("/emulated")
+        }
+        fun visit(dir: File, depth: Int) {
+            for (d in dir.listFiles().orEmpty().filter { it.isDirectory }.sortedBy { it.name }) {
+                if (d.name.startsWith(".")) continue
+                if (depth == 0 && volumeRoot && d.name.lowercase() in SYSTEM_DIRS) continue
+                if (!hasFile(d)) out += d else visit(d, depth + 1)
+            }
+        }
+        visit(root, 0)
+        return out
+    }
+
+    /**
+     * Players show the songs of a CUE album with the cover image of its folder, not the one inside the file.
+     * Marks (in place) the songs of folders that hold a .cue sheet but no cover image.
+     */
+    fun markCueFolders(tracks: MutableList<Track>) {
+        val byFolder = tracks.indices.groupBy { folderOf(tracks[it].path) }
+        for ((folder, idx) in byFolder) {
+            val dir = File(folder)
+            val cue = idx.any { tracks[it].hasCover } &&
+                dir.listFiles()?.any { it.isFile && it.extension.equals("cue", true) } == true &&
+                LocalAssets.coverFor(dir) == null
+            idx.forEach { i -> if (tracks[i].cueNoFolderCover != cue) tracks[i] = tracks[i].copy(cueNoFolderCover = cue) }
+        }
+    }
+
     /** Library order: artist, album, track number, file name. */
     val ORDER: Comparator<Track> = compareBy({ it.artist.lowercase() }, { it.album.lowercase() }, { it.trackNo.toIntOrNull() ?: 0 }, { it.fileName.lowercase() })
 
@@ -85,14 +151,16 @@ object Library {
                 val u = c.copy(hasLrc = Lrc.sidecarFor(f).exists())
                 // Checked by older playability checks (or none): check again. AIFF is re-read for its length.
                 when {
-                    u.probe >= Playability.VERSION || u.readError != null -> u
-                    Playability.isAiff(u) -> TagIO.read(f)
-                    else -> u.copy(playIssue = Playability.check(f, u), probe = Playability.VERSION)
+                    u.readError != null -> u
+                    u.probe < Playability.VERSION && Playability.isAiff(u) -> TagIO.read(f)
+                    else -> u.let { if (it.probe >= Playability.VERSION) it else it.copy(playIssue = Playability.check(f, it), probe = Playability.VERSION) }
+                        .let { if (it.coverProbe >= CoverCheck.VERSION) it else it.copy(coverIssue = if (it.hasCover) TagIO.coverIssue(f) else null, coverProbe = CoverCheck.VERSION) }
                 }
             } else TagIO.read(f)
             out += t
             progress(i + 1, files.size)
         }
+        markCueFolders(out)
         val paths = out.map { it.path }.toSet()
         val rootPrefix = root.absolutePath.trimEnd('/') + "/"
         // Scan pertama di folder ini tidak menandai semuanya sebagai "baru".

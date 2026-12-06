@@ -20,6 +20,8 @@ object LocalAssets {
         // "AlbumArt_{GUID}_Large.jpg" (Windows Media Player)
         files.firstOrNull { it.name.startsWith("AlbumArt", true) && it.name.contains("large", true) }?.let { return it }
         files.firstOrNull { f -> COVER_NAMES.any { f.nameWithoutExtension.startsWith(it, true) } && !NOT_COVER.containsMatchIn(f.name) }?.let { return it }
+        // "Sleeve Front.png", "01 Front.jpg"
+        files.firstOrNull { f -> f.nameWithoutExtension.contains("front", true) && !NOT_COVER.containsMatchIn(f.name) }?.let { return it }
         return null
     }
 

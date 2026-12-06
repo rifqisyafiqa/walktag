@@ -20,6 +20,7 @@ import walktag.core.AlbumApply
 import walktag.core.AlbumFields
 import walktag.core.Cover
 import walktag.core.CoverChange
+import walktag.core.CoverCheck
 import walktag.core.DuplicateGroup
 import walktag.core.Duplicates
 import walktag.core.Genres
@@ -97,6 +98,14 @@ class Settings(private val ctx: Context) {
     var importDelete: Boolean
         get() = p.getBoolean("importDelete", true)
         set(v) = p.edit().putBoolean("importDelete", v).apply()
+    /** After each scan, delete folders in the music folder that hold no files at all. */
+    var cleanEmptyFolders: Boolean
+        get() = p.getBoolean("cleanEmptyFolders", true)
+        set(v) = p.edit().putBoolean("cleanEmptyFolders", v).apply()
+    /** After each scan, rewrite album covers that some players can't show (see [CoverCheck]). */
+    var fixCovers: Boolean
+        get() = p.getBoolean("fixCovers", true)
+        set(v) = p.edit().putBoolean("fixCovers", v).apply()
     var player: Player
         get() = p.getString("player", null)?.let { runCatching { Player.valueOf(it) }.getOrNull() }
             ?: if (Storage(ctx).isInstalled(Storage.SONY_PLAYER)) Player.SONY else Player.OTHER
@@ -232,10 +241,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         scanJob = viewModelScope.launch {
             try {
                 cacheLoaded.await()
+                var emptied = 0
                 val res = withContext(Dispatchers.IO) {
                     val recovered = recoverPending()
                     if (recovered > 0) withContext(Dispatchers.Main) { message = "$recovered file(s) restored from an interrupted save" }
-                    Library.scan(File(root), cache) { d, t -> if (d % 10 == 0 || d == t) progress = d to t }
+                    val r = Library.scan(File(root), cache) { d, t -> if (d % 10 == 0 || d == t) progress = d to t }
+                    if (settings.cleanEmptyFolders) emptied = cleanEmptyFolders(root)
+                    r
                 }
                 // Songs checked while the scan was running must stay in the history.
                 cache = res.cache.copy(checked = cache.checked + res.cache.checked)
@@ -246,7 +258,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 if (res.newPaths.isNotEmpty()) message = "${res.newPaths.size} new song(s) found"
                 val broken = res.tracks.count { it.readError != null || it.playIssue != null }
                 if (broken > 0 && res.newPaths.isEmpty()) message = "$broken file(s) are corrupt or may not play. Tap the red bar to review."
+                if (emptied > 0) message = listOfNotNull(message.takeIf { res.newPaths.isNotEmpty() || broken > 0 }, "$emptied empty folder(s) removed").joinToString(". ")
                 if (res.tracks.isEmpty()) message = "No music files in this folder"
+                val covers = coverTodo()
+                if (covers.isNotEmpty()) {
+                    if (settings.fixCovers) fixCovers(covers, auto = true)
+                    else if (message == null) message = "${covers.size} song(s) have a cover some players can't show. Turn on cover fixing in Settings."
+                }
             } catch (e: Throwable) {
                 message = "Scan failed: ${e.message}"
             } finally {
@@ -255,30 +273,120 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private fun updateTracks(changed: List<Track>, removed: Set<String> = emptySet(), handled: Set<String> = emptySet()) {
+    // ---------------- Covers every player can show ----------------
+
+    /**
+     * Songs whose album cover some player won't show: the embedded picture itself ([CoverCheck]),
+     * a CUE album folder without cover.jpg, or a song without cover in an album whose other songs have one.
+     */
+    fun coverTodo(): List<Track> = tracks.filter {
+        it.readError == null && (it.coverProblem != null || !it.hasCover && Library.coverDonor(it, tracks) != null)
+    }
+
+    /** From the menu: fix now, also songs that failed before. */
+    fun fixCoversNow() {
+        val todo = coverTodo()
+        if (todo.isEmpty()) message = "Every album cover can already be shown by all players" else fixCovers(todo)
+    }
+
+    /** Songs that couldn't be fixed this session (unreadable picture, file that can't be written): not retried. */
+    private val coverFailed = HashSet<String>()
+
+    /**
+     * Rewrite covers so every player shows them: a ≤600 px baseline JPEG marked as front cover,
+     * cover.jpg next to CUE sheets, and the album's cover for songs of the album that have none.
+     * FLAC audio data is checked to be unchanged before a file is replaced.
+     */
+    fun fixCovers(todo: List<Track> = coverTodo(), auto: Boolean = false) {
+        if (batchJob?.isActive == true) return
+        val list = todo.filter { auto.not() || "${it.path}|${it.lastModified}" !in coverFailed }
+        if (list.isEmpty()) return
+        batchJob = launchBatch {
+            var fixed = 0; var failed = 0
+            fun fail(t: Track) { failed++; coverFailed += "${t.path}|${t.lastModified}" }
+            // 1. cover.jpg for CUE albums, taken from the cover inside the file.
+            val cueFolders = list.filter { it.cueNoFolderCover && it.hasCover }.groupBy { Library.folderOf(it.path) }
+            for ((folder, ts) in cueFolders) {
+                batch = "Adding cover.jpg: ${folder.substringAfterLast('/')}"
+                val ok = withContext(Dispatchers.IO) {
+                    runCatching {
+                        val bytes = TagIO.readFrontCover(File(ts.first().path)) ?: error("no picture")
+                        val c = Images.toWalkmanCover(bytes) ?: error("unreadable picture")
+                        val tmp = File(getApplication<Application>().cacheDir, "cover-${System.nanoTime()}.jpg")
+                        try { tmp.writeBytes(c.bytes); storage.copyIn(tmp, "$folder/cover.jpg") } finally { tmp.delete() }
+                        storage.mediaScan(listOf("$folder/cover.jpg"))
+                    }.isSuccess
+                }
+                if (ok) { fixed++; updateTracks(tracks.filter { Library.folderOf(it.path) == folder }.map { it.copy(cueNoFolderCover = false) }, artChanged = true) }
+                else ts.forEach { fail(it) }
+            }
+            // 2. Embedded covers that are too big, PNG, progressive or not marked as front cover.
+            val bad = list.filter { it.coverIssue != null }
+            bad.forEachIndexed { i, t ->
+                batch = "Fixing covers ${i + 1}/${bad.size}: ${t.displayTitle}"
+                try {
+                    val r = withContext(Dispatchers.IO) {
+                        val bytes = TagIO.readFrontCover(File(t.path)) ?: throw InvalidAudio("no picture")
+                        val c = Images.toWalkmanCover(bytes) ?: throw InvalidAudio("unreadable picture")
+                        saveTrack(t, TagEdit(cover = CoverChange.Set(c)), null, verifyAudio = true)
+                    }
+                    updateTracks(listOf(r), artChanged = true); fixed++
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) { fail(t) }
+            }
+            // 3. Songs without cover in an album whose other songs have one.
+            val bare = list.filter { !it.hasCover }
+            bare.forEachIndexed { i, t ->
+                batch = "Sharing album covers ${i + 1}/${bare.size}: ${t.displayTitle}"
+                try {
+                    val r = withContext(Dispatchers.IO) { localOne(t, fillCover = true, fillLyrics = false) }
+                    if (r != null) { updateTracks(listOf(r), artChanged = true); fixed++ } else fail(t)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) { fail(t) }
+            }
+            batch = null
+            if (fixed > 0 || !auto) message = buildString {
+                append("Covers fixed for $fixed song(s)/folder(s) so every player can show them")
+                if (failed > 0) append(", $failed couldn't be fixed")
+            }
+        }
+    }
+
+    /** Delete every folder in the music folder that holds no files. Returns how many were removed. */
+    private fun cleanEmptyFolders(root: String): Int =
+        Library.emptyFolders(File(root), olderThan = System.currentTimeMillis() - 10 * 60_000L).count { d -> runCatching { storage.deleteTree(d.path) }.isSuccess && !d.exists() }
+
+    private fun updateTracks(changed: List<Track>, removed: Set<String> = emptySet(), handled: Set<String> = emptySet(), artChanged: Boolean = false) {
         val byPath = changed.associateBy { it.path }
         tracks = tracks.filter { it.path !in removed }.map { byPath[it.path] ?: it }
         fresh = fresh - removed - handled
         cache = cache.copy(tracks = tracks, fresh = fresh, seen = cache.seen - removed)
         saveCacheNow()
-        refreshPlayer()
+        refreshPlayer(artChanged)
     }
 
     // ---------------- Music player ----------------
 
     var player by mutableStateOf(settings.player)
     private var playerJob: Job? = null
+    /** A cover was rewritten: Poweramp only shows the new one after a full rescan. */
+    private var playerFullRescan = false
 
     /**
      * Android's media library is updated per file right after each save ([Storage.mediaScan]).
      * Poweramp keeps its own library: ask it to rescan once changes settle (one request per batch).
      */
-    private fun refreshPlayer() {
+    private fun refreshPlayer(artChanged: Boolean = false) {
         if (player != Player.POWERAMP) return
+        if (artChanged) playerFullRescan = true
         playerJob?.cancel()
         playerJob = viewModelScope.launch {
             delay(if (batchJob?.isActive == true) 15_000 else 2_000)
-            withContext(Dispatchers.IO) { storage.powerampRescan() }
+            val full = playerFullRescan
+            playerFullRescan = false
+            withContext(Dispatchers.IO) { storage.powerampRescan(full) }
         }
     }
 
@@ -528,8 +636,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * Write tags to a temporary copy, then overwrite the original (safe for microSD through SAF).
      * [lrcText] null = .lrc untouched; blank = delete the .lrc.
      */
-    private fun saveTrack(t: Track, edit: TagEdit, lrcText: String?): Track {
+    private fun saveTrack(t: Track, edit: TagEdit, lrcText: String?, verifyAudio: Boolean = false): Track {
         val src = File(t.path)
+        // Poweramp keeps showing the old art until a full rescan.
+        if (edit.cover != CoverChange.Keep) playerFullRescan = true
         val tmp = File(pendingDir, "edit-${System.nanoTime()}.${t.ext}")
         val journal = File(tmp.path + ".target")
         var keepForRecovery = false
@@ -540,6 +650,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             val check = TagIO.read(tmp)
             if (check.readError != null) throw InvalidAudio(check.readError)
             if (t.durationSec > 0 && kotlin.math.abs(check.durationSec - t.durationSec) > 5) throw InvalidAudio("length changed")
+            if (verifyAudio && t.ext == "flac" && CoverCheck.flacAudioHash(tmp) != CoverCheck.flacAudioHash(src)) throw InvalidAudio("audio data changed")
             // Journal: if the app dies while overwriting, the overwrite is finished from this copy on next start.
             journal.writeText(t.path)
             keepForRecovery = true
@@ -607,6 +718,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     } catch (e: InvalidAudio) { broken++ } catch (e: Throwable) { }
                 }
             }
+            // A song can get its cover from another song of the album that only got one just now.
+            if (fillCover) localOk += shareAlbumCovers(targets)
             batch = null
             // Latest version of each song, then see what's still missing.
             val byPath = tracks.associateBy { it.path }
@@ -633,6 +746,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (fillCover && !t.hasCover) {
             val img = f.parentFile?.let { LocalAssets.coverFor(it) }
             val cover = img?.let { runCatching { Images.toWalkmanCover(it.readBytes()) }.getOrNull() }
+                ?: albumCover(t)
             if (cover != null) edit = edit.copy(cover = CoverChange.Set(cover))
         }
         if (fillLyrics && !t.hasLyrics) {
@@ -645,6 +759,30 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
         if (edit == TagEdit() && lrc == null) return null
         return saveTrack(t, edit, lrc)
+    }
+
+    /** The cover of another song of the same album (Poweramp shows an album without art when some songs have none). */
+    private fun albumCover(t: Track): Cover? {
+        val donor = Library.coverDonor(t, tracks) ?: return null
+        val bytes = runCatching { TagIO.readCover(File(donor.path)) }.getOrNull() ?: return null
+        return runCatching { Images.toWalkmanCover(bytes) }.getOrNull()
+    }
+
+    /** Give songs still without a cover the cover of their album (taken from another song). Returns how many. */
+    private suspend fun shareAlbumCovers(targets: List<Track>): Int {
+        val byPath = tracks.associateBy { it.path }
+        val need = targets.mapNotNull { byPath[it.path] }.filter { !it.hasCover && it.readError == null }
+        var n = 0
+        need.forEachIndexed { i, t ->
+            batch = "Sharing album covers ${i + 1}/${need.size}: ${t.displayTitle}"
+            try {
+                val r = withContext(Dispatchers.IO) { localOne(t, fillCover = true, fillLyrics = false) }
+                if (r != null) { updateTracks(listOf(r), handled = setOf(r.path)); n++ }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) { }
+        }
+        return n
     }
 
     fun startOnline(o: OnlineOffer) {
@@ -688,10 +826,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 // Also when cancelled: songs already searched stay recorded.
                 if (unsaved > 0) saveCacheNow()
             }
+            // Songs the search couldn't match get the cover another song of their album just received.
+            val shared = if (fillCover) shareAlbumCovers(todo) else 0
             batch = null
             message = buildString {
                 if (localDone > 0) append("From folders: $localDone. ")
                 append("Internet: $ok completed, $notFound not found")
+                if (shared > 0) append(", $shared cover(s) copied from the same album")
                 if (failed > 0) append(", $failed failed")
                 if (broken > 0) append(", $broken corrupt")
                 if (offline > 0) append(", $offline connection errors (retried next time)")
@@ -1254,12 +1395,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
             updateTracks(emptyList(), removed = removed)
+            val emptied = withContext(Dispatchers.IO) { removeEmptyFolders(removed.map { Library.folderOf(it) }.toSet()) }
             val keeps = duplicates.map { it.keep.path }
             withContext(Dispatchers.IO) { storage.mediaScan(keeps.map { Lrc.sidecarPath(it) }) }
             duplicates = Duplicates.find(tracks)
             dupSelected = duplicates.flatMap { g -> g.remove.map { it.path } }.toSet()
             batch = null
-            message = "${removed.size} file(s) deleted" + if (errors.isNotEmpty()) "; failed: ${errors.first()}" else ""
+            message = "${removed.size} file(s) deleted" + (if (emptied > 0) ", $emptied empty folder(s) removed" else "") + if (errors.isNotEmpty()) "; failed: ${errors.first()}" else ""
         }
     }
 }

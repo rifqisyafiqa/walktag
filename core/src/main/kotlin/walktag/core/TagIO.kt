@@ -100,7 +100,7 @@ object TagIO {
                 if (t.durationSec < 1.0 && Playability.isAiff(t)) {
                     Aiff.read(f)?.let { a -> t.copy(durationSec = a.durationSec, sampleRate = if (t.sampleRate > 0) t.sampleRate else a.rate.toInt(), bitDepth = if (t.bitDepth > 0) t.bitDepth else a.bits) } ?: t
                 } else t
-            }.let { it.copy(playIssue = Playability.check(f, it), probe = Playability.VERSION) }
+            }.let { it.copy(playIssue = Playability.check(f, it), probe = Playability.VERSION, coverIssue = coverIssueOf(t, it.ext), coverProbe = CoverCheck.VERSION) }
         } catch (e: Throwable) {
             base.copy(readError = e.message ?: e.javaClass.simpleName)
         }
@@ -110,6 +110,31 @@ object TagIO {
         ensure()
         return runCatching { AudioFileIO.read(f).tag?.firstArtwork?.binaryData }.getOrNull()
     }
+
+    /** The front cover when the song has one marked as such, otherwise its first picture. */
+    fun readFrontCover(f: File): ByteArray? {
+        ensure()
+        return runCatching {
+            val arts = AudioFileIO.read(f).tag?.artworkList.orEmpty().filter { it.binaryData?.isNotEmpty() == true }
+            (arts.firstOrNull { it.pictureType == CoverCheck.FRONT } ?: arts.firstOrNull())?.binaryData
+        }.getOrNull()
+    }
+
+    /** Only the cover check of [read], for songs read before it existed. */
+    fun coverIssue(f: File): String? {
+        ensure()
+        return runCatching { coverIssueOf(AudioFileIO.read(f).tag, f.extension.lowercase()) }.getOrNull()
+    }
+
+    /** MP4 and WMA tags store no picture type, so only the image itself is checked there. */
+    private fun coverIssueOf(t: Tag?, ext: String): String? {
+        if (t == null) return null
+        val pics = runCatching { t.artworkList }.getOrNull().orEmpty()
+            .map { CoverCheck.Pic(it.pictureType, it.mimeType.orEmpty(), it.binaryData ?: ByteArray(0)) }
+        return CoverCheck.issue(pics, typed = ext !in UNTYPED_ART)
+    }
+
+    private val UNTYPED_ART = setOf("m4a", "mp4", "aac", "wma")
 
     fun readEmbeddedLyrics(f: File): String {
         ensure()
